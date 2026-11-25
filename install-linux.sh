@@ -42,7 +42,7 @@ echo "Setting up Linux from ${DOTFILES_DIR}"
 echo
 echo "This will replace the following with symlinks into this repo:"
 echo "  ~/.zshrc  ~/.zprofile  ~/.config/git/ignore  ~/.ssh/config"
-echo "  ~/.local/bin/limits"
+echo "  ~/.local/bin/{limits,wlimits}"
 echo "  ~/.config/ghostty/config, only where Ghostty is installed"
 echo "  VS Code and Cursor settings.json, only where those editors are installed"
 echo "  status-line scripts in ~/.claude and ~/.gemini/antigravity-cli"
@@ -174,8 +174,10 @@ link_file "${DOTFILES_DIR}/ssh/config" "$HOME/.ssh/config"
 chmod 600 "${DOTFILES_DIR}/ssh/config" 2>/dev/null || true
 
 # The mac-* scripts drive Homebrew casks, launchd and `defaults`; only the
-# portable one is linked here.
-link_file "${DOTFILES_DIR}/bin/limits" "$HOME/.local/bin/limits"
+# portable ones are linked here.
+for script in limits wlimits; do
+    link_file "${DOTFILES_DIR}/bin/$script" "$HOME/.local/bin/$script"
+done
 group_done "Configuration links and Git include" "$FAILURES_BEFORE"
 
 setup_agent_configs

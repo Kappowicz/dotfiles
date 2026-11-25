@@ -149,6 +149,7 @@ dotfiles/
 │   ├── mac-settings          # Export/apply macOS preferences
 │   ├── mac-backup            # Encrypted private configuration backup
 │   ├── limits                # Agent quota dashboard (Python standard library)
+│   ├── wlimits               # Live alternate-screen wrapper for `limits -w`
 │   └── lib/                  # Shared shell code: install-common.sh (both installers),
 │                             #   maintenance.sh (mac-update, mac-cleanup)
 └── launchd/                  # Agent templates for the two scripts

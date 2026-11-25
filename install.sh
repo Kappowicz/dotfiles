@@ -42,7 +42,7 @@ echo
 echo "This will replace the following with symlinks into this repo:"
 echo "  ~/.zshrc  ~/.zprofile  ~/.config/{git/ignore,ghostty,linearmouse,topgrade.toml}"
 echo "  ~/.ssh/config  VS Code and Cursor settings.json"
-echo "  ~/.local/bin/{mac-update,mac-cleanup,mac-settings,mac-backup,limits}"
+echo "  ~/.local/bin/{mac-update,mac-cleanup,mac-settings,mac-backup,limits,wlimits}"
 echo "  status-line scripts in ~/.claude and ~/.gemini/antigravity-cli"
 echo "    (also under ~/.agy-profile2 and ~/.agy-profile3, only if they already exist)"
 echo "Existing files are backed up, not deleted."
@@ -128,7 +128,7 @@ link_file "${DOTFILES_DIR}/cursor/settings.json" "$HOME/Library/Application Supp
 link_file "${DOTFILES_DIR}/ssh/config" "$HOME/.ssh/config"
 chmod 600 "${DOTFILES_DIR}/ssh/config" 2>/dev/null || true
 
-for script in mac-update mac-cleanup mac-settings mac-backup limits; do
+for script in mac-update mac-cleanup mac-settings mac-backup limits wlimits; do
     link_file "${DOTFILES_DIR}/bin/$script" "$HOME/.local/bin/$script"
 done
 group_done "Configuration links and Git include" "$FAILURES_BEFORE"

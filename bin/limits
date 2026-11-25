@@ -1,51 +1,71 @@
 #!/usr/bin/env python3
 """
-check_limits.py - Sprawdza i wyświetla pozostałe limity dla wszystkich agentów:
-  1. agent (Cursor CLI)
+limits - Sprawdza i wyświetla pozostałe limity dla agentów AI:
+  1. agent  (Cursor CLI)
   2. claude (Claude Code CLI)
-  3. codex (Codex CLI)
-  4. agy   (Google Antigravity - account)
-  5. agy2  (Google Antigravity - account)
-  6. agy3  (Google Antigravity - account)
+  3. codex  (Codex CLI)
+  4. agy    (Google Antigravity - profil główny)
+  5. agy2   (Google Antigravity - profil 2, jeśli skonfigurowany)
+  6. agy3   (Google Antigravity - profil 3, jeśli skonfigurowany)
 """
 
-import sys
-import os
-import pwd
+import argparse
+import concurrent.futures
+from datetime import datetime, timezone
 import io
 import json
 import math
-import time
+import os
+import pwd
+import re
+import select
+import shutil
 import signal
 import subprocess
-import urllib.request
+import sys
+import threading
+import time
+import unicodedata
 import urllib.error
-import urllib.parse
-import argparse
-from datetime import datetime, timezone
-import concurrent.futures
+import urllib.request
 
 REAL_HOME = os.environ.get("LIMITS_HOME", pwd.getpwuid(os.getuid()).pw_dir)
 CACHE_DIR = os.path.join(REAL_HOME, ".cache", "agent_limits")
-SCRIPT_PATH = os.path.abspath(__file__)
 
 AGY_PROFILES = [
     {
         "name": "agy",
         "label": "agy (Profil 1)",
         "home": REAL_HOME,
+        "optional": False,
     },
     {
         "name": "agy2",
         "label": "agy2 (Profil 2)",
         "home": os.path.join(REAL_HOME, ".agy-profile2"),
+        "optional": True,
     },
     {
         "name": "agy3",
         "label": "agy3 (Profil 3)",
         "home": os.path.join(REAL_HOME, ".agy-profile3"),
+        "optional": True,
     },
 ]
+
+VALID_TARGETS = (
+    "all",
+    "agent",
+    "cursor",
+    "claude",
+    "codex",
+    "openai",
+    "agy",
+    "agy2",
+    "agy3",
+    "agy-all",
+    "google",
+)
 
 # ANSI styling
 BOLD = "\033[1m"
@@ -58,6 +78,18 @@ CYAN = "\033[36m"
 BLUE = "\033[34m"
 MAGENTA = "\033[35m"
 
+_ANSI_ESCAPE_RE = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+
+
+def disable_colors():
+    global BOLD, DIM, RESET, GREEN, YELLOW, RED, CYAN, BLUE, MAGENTA
+    BOLD = DIM = RESET = GREEN = YELLOW = RED = CYAN = BLUE = MAGENTA = ""
+
+
+if os.environ.get("NO_COLOR"):
+    disable_colors()
+
+
 def color_for_remaining(rem_pct):
     if rem_pct is None:
         return DIM
@@ -67,15 +99,17 @@ def color_for_remaining(rem_pct):
         return YELLOW
     return RED
 
+
 def render_bar(rem_pct, width=16):
     if rem_pct is None:
-        return f"{DIM}[{'─'*width}]{RESET}"
+        return f"{DIM}[{'─' * width}]{RESET}"
     pct = max(0.0, min(100.0, float(rem_pct)))
     filled = int(round((pct / 100.0) * width))
     empty = width - filled
     color = color_for_remaining(pct)
-    bar = f"{color}{'█'*filled}{DIM}{'░'*empty}{RESET}"
+    bar = f"{color}{'█' * filled}{DIM}{'░' * empty}{RESET}"
     return f"[{bar}]"
+
 
 def format_relative_seconds(seconds):
     if seconds is None or seconds < 0:
@@ -92,6 +126,7 @@ def format_relative_seconds(seconds):
         return f"{minutes}m"
     return f"{max(1, seconds)}s"
 
+
 def format_age(seconds):
     if seconds is None:
         return ""
@@ -99,27 +134,63 @@ def format_age(seconds):
         return "przed chwilą"
     return f"{format_relative_seconds(seconds)} temu"
 
-def parse_iso_duration(iso_str):
-    if not iso_str:
+
+def parse_iso_timestamp(iso_str):
+    """
+    Zwraca uniksowy znacznik czasu (float) dla ISO-8601 albo None.
+    Pomija wartości-wartowników w rodzaju 1970-01-01T00:00:00Z, którymi
+    Antigravity oznacza nieużywane jeszcze okno limitu.
+    """
+    if not iso_str or not isinstance(iso_str, str):
         return None
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        diff = (dt - now).total_seconds()
-        return max(0, int(diff))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        if ts <= 86400:
+            return None
+        return ts
     except Exception:
         return None
 
-def format_reset_time(iso_str_or_sec):
-    if isinstance(iso_str_or_sec, (int, float)):
-        sec = int(iso_str_or_sec)
+
+def parse_iso_duration(iso_str, now_ts=None):
+    ts = parse_iso_timestamp(iso_str)
+    if ts is None:
+        return None
+    ref = time.time() if now_ts is None else now_ts
+    return max(0, int(ts - ref))
+
+
+def to_reset_seconds(value, age_seconds=0, now_ts=None):
+    if value is None:
+        return None
+    ref = time.time() if now_ts is None else now_ts
+    if isinstance(value, (int, float)):
+        sec = float(value)
         if sec > 1_000_000_000:
-            sec = max(0, sec - int(time.time()))
-    else:
-        sec = parse_iso_duration(iso_str_or_sec)
+            return max(0, int(sec - ref))
+        return max(0, int(sec - float(age_seconds or 0)))
+    return parse_iso_duration(value, now_ts=ref)
+
+
+def format_reset_time(iso_str_or_sec, age_seconds=0, now_ts=None):
+    sec = to_reset_seconds(iso_str_or_sec, age_seconds=age_seconds, now_ts=now_ts)
     if sec is None or sec <= 0:
         return ""
     return f"za {format_relative_seconds(sec)}"
+
+
+def format_window_label(limit_window_seconds, default_hours=5):
+    if not limit_window_seconds:
+        return f"Limit {default_hours}-godzinny:"
+    sec = int(limit_window_seconds)
+    if sec >= 86400 and sec % 86400 == 0:
+        return f"Limit {sec // 86400}-dniowy:"
+    hrs = max(1, round(sec / 3600))
+    return f"Limit {hrs}-godzinny:"
+
 
 def shorten_account(account):
     """
@@ -135,26 +206,116 @@ def shorten_account(account):
         return user
     return account
 
+
+def write_json_atomic(path, data):
+    """Atomowy zapis z prawami 0600 — bez półzapisanych plików przy wyścigu z wlimits."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def format_stale_note(res):
+    if res.get("stale"):
+        age_str = format_age(res.get("age_seconds"))
+        age_part = f" ({age_str})" if age_str else ""
+        err = (res.get("stale_error") or "").strip()
+        if "token wygasł" in err:
+            reason = err
+        else:
+            reason = "błąd odświeżania"
+        return f" · {YELLOW}cache{age_part} — {reason}{RESET}{DIM}"
+    if res.get("cached"):
+        return f" · {YELLOW}cache lokalny{RESET}{DIM}"
+    return ""
+
+
 # -------------------------------------------------------------
 # 1. Claude Fetcher
 # -------------------------------------------------------------
-# Tokenów tylko używamy, nigdy ich nie odświeżamy ani nie zapisujemy. Refresh
-# token bywa jednorazowy: gdyby ten skrypt go wymienił, a zapis się nie udał
-# albo ścigał z działającym CLI, właściciel tokena (Claude Code, Codex) zostałby
+# Tokenów tylko używamy, nigdy ich nie odświeżamy ani nie zapisujemy. Gdyby ten
+# skrypt wymienił jednorazowy token odświeżający, a zapis się nie udał albo
+# ścigał z działającym CLI, właściciel sesji (Claude Code, Codex) zostałby
 # wylogowany. Wygasły token odświeża samo CLI przy następnym uruchomieniu.
-def sanitize_expired_claude_windows(usage):
+def sanitize_expired_claude_windows(usage, now_ts=None):
     """Jeśli w cache'u minął czas resets_at danego okna, wyzeruj jego zużycie."""
     if not isinstance(usage, dict):
         return
-    for key in ("five_hour", "seven_day"):
+    ref = time.time() if now_ts is None else now_ts
+    for key in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"):
         win = usage.get(key)
         if not isinstance(win, dict):
             continue
-        resets_at = win.get("resets_at")
-        if resets_at and parse_iso_duration(resets_at) == 0:
+        ts = parse_iso_timestamp(win.get("resets_at"))
+        if ts is not None and ts <= ref:
             win["utilization"] = 0.0
             win["resets_at"] = None
             win["locked_reason"] = None
+
+
+def read_claude_local_meta(oauth=None):
+    email = None
+    sub_type = None
+    if isinstance(oauth, dict):
+        sub_type = oauth.get("subscriptionType")
+
+    claude_json_path = os.path.join(REAL_HOME, ".claude.json")
+    cached_utilization = None
+    if os.path.exists(claude_json_path):
+        try:
+            with open(claude_json_path, encoding="utf-8") as f:
+                cdata = json.load(f)
+            acc = cdata.get("oauthAccount")
+            if isinstance(acc, dict):
+                email = acc.get("emailAddress") or email
+            cached_utilization = (cdata.get("cachedUsageUtilization") or {}).get("utilization")
+        except Exception:
+            pass
+
+    plan_label = f"Claude {sub_type.capitalize()}" if isinstance(sub_type, str) and sub_type else "Claude Pro"
+    return email, plan_label, cached_utilization
+
+
+def read_claude_credentials(env):
+    """Odczytuje poświadczenia Claude Code tylko do odczytu (Keychain na macOS, plik na Linuxie)."""
+    last_err = None
+    if shutil.which("security", path=env.get("PATH")):
+        try:
+            cmd = ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]
+            p = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env, timeout=3)
+            creds = json.loads(p.stdout.strip())
+            oauth = creds.get("claudeAiOauth") if isinstance(creds.get("claudeAiOauth"), dict) else creds
+            token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+            if token:
+                return token, oauth, None
+            last_err = "brak accessToken w Keychain"
+        except Exception as e:
+            last_err = f"Brak tokena w Keychain: {e}"
+
+    creds_path = os.path.join(REAL_HOME, ".claude", ".credentials.json")
+    if os.path.exists(creds_path):
+        try:
+            with open(creds_path, encoding="utf-8") as f:
+                creds = json.load(f)
+            oauth = creds.get("claudeAiOauth") if isinstance(creds.get("claudeAiOauth"), dict) else creds
+            token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+            if token:
+                return token, oauth, None
+            last_err = "brak accessToken w ~/.claude/.credentials.json"
+        except Exception as e:
+            last_err = f"Błąd odczytu ~/.claude/.credentials.json: {e}"
+
+    return None, None, last_err or "Brak poświadczeń Claude Code (uruchom 'claude')"
+
 
 def fetch_claude_quota(cache_ttl=0):
     cache_file = os.path.join(CACHE_DIR, "claude_quota.json")
@@ -163,137 +324,216 @@ def fetch_claude_quota(cache_ttl=0):
         try:
             mtime = os.path.getmtime(cache_file)
             if now - mtime < cache_ttl:
-                with open(cache_file) as f:
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["age_seconds"] = int(now - mtime)
-                    return data
+                data["age_seconds"] = int(now - mtime)
+                sanitize_expired_claude_windows(data.get("usage"), now_ts=now)
+                return data
         except Exception:
             pass
+
+    env = os.environ.copy()
+    env["HOME"] = REAL_HOME
+    token, oauth, cred_err = read_claude_credentials(env)
+    email, plan_label, cached_utilization = read_claude_local_meta(oauth)
 
     res_data = {
         "status": "ok",
         "agent": "claude",
-        "account": "Claude Pro",
-        "details": {}
+        "account": email or plan_label,
+        "email": email,
+        "plan_label": plan_label,
+        "details": {},
     }
-    token = None
-    creds = None
-    oauth = None
-    env = os.environ.copy()
-    env["HOME"] = REAL_HOME
-    try:
-        cmd = ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        p = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
-        creds = json.loads(p.stdout.strip())
-        oauth = creds.get("claudeAiOauth") or creds
-        token = oauth.get("accessToken")
-        if not token:
-            raise ValueError("brak accessToken")
-    except Exception as e:
-        # Fallback to ~/.claude.json
-        claude_json_path = os.path.join(REAL_HOME, ".claude.json")
-        if os.path.exists(claude_json_path):
-            try:
-                with open(claude_json_path) as f:
-                    cdata = json.load(f)
-                    cached = cdata.get("cachedUsageUtilization", {}).get("utilization", {})
-                    if cached:
-                        res_data["cached"] = True
-                        res_data["usage"] = cached
-                        return res_data
-            except Exception:
-                pass
+
+    if not token:
+        if isinstance(cached_utilization, dict) and cached_utilization:
+            sanitize_expired_claude_windows(cached_utilization, now_ts=now)
+            res_data["cached"] = True
+            res_data["usage"] = cached_utilization
+            return res_data
         res_data["status"] = "error"
-        res_data["error"] = f"Brak tokena w Keychain: {e}"
+        res_data["error"] = cred_err
         return res_data
 
-    def make_usage_req(tok):
-        return urllib.request.Request(
-            "https://api.anthropic.com/api/oauth/usage",
-            headers={
-                "Authorization": f"Bearer {tok}",
-                "User-Agent": "Claude-Code/1.0.0",
-                "anthropic-client": "claude-code",
-            }
-        )
+    req = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/usage",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "Claude-Code/1.0.0",
+            "anthropic-client": "claude-code",
+        },
+    )
 
     try:
         try:
-            with urllib.request.urlopen(make_usage_req(token), timeout=4) as response:
+            with urllib.request.urlopen(req, timeout=4) as response:
                 usage = json.loads(response.read().decode())
         except urllib.error.HTTPError as he:
-            if he.code == 401:
-                raise RuntimeError("token wygasł — uruchom 'claude', aby go odświeżyć") from he
+            code = he.code
+            he.close()
+            if code == 401:
+                raise RuntimeError("token wygasł — uruchom 'claude', aby go odświeżyć") from None
             raise
 
         res_data["usage"] = usage
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(cache_file, "w") as f:
-                json.dump(res_data, f)
+            write_json_atomic(cache_file, res_data)
         except Exception:
             pass
         return res_data
     except Exception as e:
-        # If live fetch fails, try to return stale cache
         if os.path.exists(cache_file):
             try:
                 mtime = os.path.getmtime(cache_file)
-                with open(cache_file) as f:
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["stale"] = True
-                    data["age_seconds"] = int(now - mtime)
-                    data["stale_error"] = str(e)
-                    sanitize_expired_claude_windows(data.get("usage"))
-                    return data
+                data["stale"] = True
+                data["age_seconds"] = int(now - mtime)
+                data["stale_error"] = str(e)
+                if email and not data.get("email"):
+                    data["email"] = email
+                if plan_label and not data.get("plan_label"):
+                    data["plan_label"] = plan_label
+                sanitize_expired_claude_windows(data.get("usage"), now_ts=now)
+                return data
             except Exception:
                 pass
         res_data["status"] = "error"
         res_data["error"] = f"Błąd API Anthropic: {e}"
         return res_data
 
+
 # -------------------------------------------------------------
 # 2. Cursor (agent) Fetcher
 # -------------------------------------------------------------
-def fetch_cursor_quota(cache_ttl=0):
+def sanitize_expired_cursor_usage(usage, now_ts=None):
+    """Jeśli w cache'u minął koniec cyklu rozliczeniowego Cursor, wyzeruj zużycie."""
+    if not isinstance(usage, dict):
+        return
+    end_ms = usage.get("billingCycleEnd")
+    if not end_ms:
+        return
+    ref = time.time() if now_ts is None else now_ts
+    try:
+        if int(end_ms) / 1000.0 <= ref:
+            plan = usage.get("planUsage")
+            if isinstance(plan, dict):
+                plan["totalPercentUsed"] = 0.0
+                plan["autoPercentUsed"] = 0.0
+                plan["apiPercentUsed"] = 0.0
+                plan["totalSpend"] = 0
+                plan["includedSpend"] = 0
+                if plan.get("limit") is not None:
+                    plan["remaining"] = plan["limit"]
+            usage["billingCycleEnd"] = None
+    except Exception:
+        pass
+
+
+def resolve_cursor_account(env, cache_file, force_refresh=False):
+    # 1. Lokalny plik konfiguracyjny CLI (~/.cursor/cli-config.json) — natychmiastowy odczyt bez subprocesu
+    cli_cfg = os.path.join(REAL_HOME, ".cursor", "cli-config.json")
+    if os.path.exists(cli_cfg):
+        try:
+            with open(cli_cfg, encoding="utf-8") as f:
+                cfg = json.load(f)
+            email = (cfg.get("authInfo") or {}).get("email")
+            if email:
+                return email
+        except Exception:
+            pass
+
+    # 2. Wcześniejszy cache (unikamy odpalania ciężkiego `agent status` co minutę w wlimits)
+    if not force_refresh and os.path.exists(cache_file):
+        try:
+            with open(cache_file, encoding="utf-8") as f:
+                cached_acc = json.load(f).get("account")
+            if cached_acc and "@" in cached_acc:
+                return cached_acc
+        except Exception:
+            pass
+
+    # 3. Ostateczność: `agent status`
+    if shutil.which("agent", path=env.get("PATH")):
+        try:
+            p_stat = subprocess.run(["agent", "status"], capture_output=True, text=True, timeout=2, env=env)
+            for line in p_stat.stdout.splitlines():
+                if "Logged in as" in line:
+                    acc = line.replace("✓", "").replace("Logged in as", "").strip()
+                    if acc:
+                        return acc
+        except Exception:
+            pass
+
+    return "Cursor Pro"
+
+
+def read_cursor_token(env):
+    last_err = None
+    if shutil.which("security", path=env.get("PATH")):
+        try:
+            cmd = ["security", "find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"]
+            p = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env, timeout=3)
+            tok = p.stdout.strip()
+            if tok:
+                return tok, None
+        except Exception as e:
+            last_err = f"Brak tokena w Keychain: {e}"
+
+    if shutil.which("secret-tool", path=env.get("PATH")):
+        try:
+            cmd = ["secret-tool", "lookup", "service", "cursor-access-token", "account", "cursor-user"]
+            p = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env, timeout=3)
+            tok = p.stdout.strip()
+            if tok:
+                return tok, None
+        except Exception as e:
+            last_err = f"Brak tokena w secret-tool: {e}"
+
+    for rel in ((".config", "cursor", "auth.json"), (".cursor", "auth.json")):
+        auth_path = os.path.join(REAL_HOME, *rel)
+        if os.path.exists(auth_path):
+            try:
+                with open(auth_path, encoding="utf-8") as f:
+                    tok = json.load(f).get("accessToken")
+                if tok:
+                    return tok, None
+            except Exception as e:
+                last_err = f"Błąd odczytu {auth_path}: {e}"
+
+    return None, last_err or "Brak tokena Cursor (użyj 'agent login')"
+
+
+def fetch_cursor_quota(cache_ttl=0, force_refresh=False):
     cache_file = os.path.join(CACHE_DIR, "cursor_quota.json")
     now = time.time()
     if cache_ttl > 0 and os.path.exists(cache_file):
         try:
             mtime = os.path.getmtime(cache_file)
             if now - mtime < cache_ttl:
-                with open(cache_file) as f:
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["age_seconds"] = int(now - mtime)
-                    return data
+                data["age_seconds"] = int(now - mtime)
+                sanitize_expired_cursor_usage(data.get("usage"), now_ts=now)
+                return data
         except Exception:
             pass
+
+    env = os.environ.copy()
+    env["HOME"] = REAL_HOME
 
     res_data = {
         "status": "ok",
         "agent": "agent",
-        "account": "Cursor Pro",
-        "details": {}
+        "account": resolve_cursor_account(env, cache_file, force_refresh=force_refresh),
+        "details": {},
     }
-    env = os.environ.copy()
-    env["HOME"] = REAL_HOME
 
-    # Try getting user email
-    try:
-        p_stat = subprocess.run(["agent", "status"], capture_output=True, text=True, timeout=2, env=env)
-        for line in p_stat.stdout.splitlines():
-            if "Logged in as" in line:
-                res_data["account"] = line.replace("✓", "").replace("Logged in as", "").strip()
-    except Exception:
-        pass
-
-    try:
-        cmd = ["security", "find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"]
-        p = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
-        cursor_token = p.stdout.strip()
-    except Exception as e:
+    cursor_token, tok_err = read_cursor_token(env)
+    if not cursor_token:
         res_data["status"] = "error"
-        res_data["error"] = f"Brak tokena w Keychain: {e}"
+        res_data["error"] = tok_err
         return res_data
 
     try:
@@ -303,36 +543,91 @@ def fetch_cursor_quota(cache_ttl=0):
             headers={
                 "Authorization": f"Bearer {cursor_token}",
                 "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1"
+                "Connect-Protocol-Version": "1",
             },
-            method="POST"
+            method="POST",
         )
-        with urllib.request.urlopen(req, timeout=4) as response:
-            usage = json.loads(response.read().decode())
-            res_data["usage"] = usage
-            try:
-                os.makedirs(CACHE_DIR, exist_ok=True)
-                with open(cache_file, "w") as f:
-                    json.dump(res_data, f)
-            except Exception:
-                pass
-            return res_data
+        try:
+            with urllib.request.urlopen(req, timeout=4) as response:
+                usage = json.loads(response.read().decode())
+        except urllib.error.HTTPError as he:
+            code = he.code
+            he.close()
+            if code == 401:
+                raise RuntimeError("token wygasł — uruchom 'agent login', aby go odświeżyć") from None
+            raise
+
+        res_data["usage"] = usage
+        try:
+            write_json_atomic(cache_file, res_data)
+        except Exception:
+            pass
+        return res_data
     except Exception as e:
         if os.path.exists(cache_file):
             try:
-                with open(cache_file) as f:
+                mtime = os.path.getmtime(cache_file)
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["stale"] = True
-                    return data
+                data["stale"] = True
+                data["age_seconds"] = int(now - mtime)
+                data["stale_error"] = str(e)
+                sanitize_expired_cursor_usage(data.get("usage"), now_ts=now)
+                return data
             except Exception:
                 pass
         res_data["status"] = "error"
         res_data["error"] = f"Błąd API Cursor: {e}"
         return res_data
 
+
 # -------------------------------------------------------------
 # 3. Codex Fetcher
 # -------------------------------------------------------------
+def codex_window_remaining_seconds(win, age_seconds=0, now_ts=None):
+    """
+    Zwraca liczbę sekund do resetu okna Codex (może być <= 0 gdy okno już wygasło).
+    Zawsze preferuje bezwzględny uniksowy `reset_at` nad względnym `reset_after_seconds`,
+    żeby dane z cache nie zamrażały licznika w miejscu.
+    """
+    if not isinstance(win, dict):
+        return None
+    ref = time.time() if now_ts is None else now_ts
+    reset_at = win.get("reset_at")
+    if isinstance(reset_at, (int, float)) and reset_at > 86400:
+        return float(reset_at) - ref
+    reset_after = win.get("reset_after_seconds")
+    if isinstance(reset_after, (int, float)) and reset_after > 0:
+        return float(reset_after) - float(age_seconds or 0)
+    return None
+
+
+def sanitize_expired_codex_windows(usage, age_seconds=0, now_ts=None):
+    """Zeruje okna Codex, których czas resetu w cache już minął."""
+    if not isinstance(usage, dict):
+        return
+    rate_limit = usage.get("rate_limit")
+    if not isinstance(rate_limit, dict):
+        return
+    ref = time.time() if now_ts is None else now_ts
+    any_exhausted = False
+    for key in ("primary_window", "secondary_window"):
+        win = rate_limit.get(key)
+        if not isinstance(win, dict):
+            continue
+        rem_sec = codex_window_remaining_seconds(win, age_seconds=age_seconds, now_ts=ref)
+        if rem_sec is not None and rem_sec <= 0:
+            win["used_percent"] = 0.0
+            win["reset_at"] = None
+            win["reset_after_seconds"] = None
+        elif win.get("used_percent") is not None and float(win["used_percent"]) >= 100.0:
+            any_exhausted = True
+
+    if not any_exhausted:
+        rate_limit["limit_reached"] = False
+        rate_limit["allowed"] = True
+
+
 def fetch_codex_quota(cache_ttl=0):
     cache_file = os.path.join(CACHE_DIR, "codex_quota.json")
     now = time.time()
@@ -340,10 +635,13 @@ def fetch_codex_quota(cache_ttl=0):
         try:
             mtime = os.path.getmtime(cache_file)
             if now - mtime < cache_ttl:
-                with open(cache_file) as f:
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["age_seconds"] = int(now - mtime)
-                    return data
+                data["age_seconds"] = int(now - mtime)
+                sanitize_expired_codex_windows(
+                    data.get("usage"), age_seconds=data["age_seconds"], now_ts=now
+                )
+                return data
         except Exception:
             pass
 
@@ -351,7 +649,7 @@ def fetch_codex_quota(cache_ttl=0):
         "status": "ok",
         "agent": "codex",
         "account": "Codex",
-        "details": {}
+        "details": {},
     }
 
     auth_file = os.path.join(REAL_HOME, ".codex", "auth.json")
@@ -361,7 +659,7 @@ def fetch_codex_quota(cache_ttl=0):
         return res_data
 
     try:
-        with open(auth_file) as f:
+        with open(auth_file, encoding="utf-8") as f:
             auth_data = json.load(f)
     except Exception as e:
         res_data["status"] = "error"
@@ -377,26 +675,25 @@ def fetch_codex_quota(cache_ttl=0):
         res_data["error"] = "Brak tokena w ~/.codex/auth.json"
         return res_data
 
-    def make_request(auth_tok):
-        r = urllib.request.Request(
-            "https://chatgpt.com/backend-api/wham/usage",
-            headers={
-                "Authorization": f"Bearer {auth_tok}",
-                "User-Agent": "codex-cli/0.156.1",
-            }
-        )
-        if account_id:
-            r.add_header("chatgpt-account-id", account_id)
-        return r
+    req = urllib.request.Request(
+        "https://chatgpt.com/backend-api/wham/usage",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "codex-cli/0.156.1",
+        },
+    )
+    if account_id:
+        req.add_header("chatgpt-account-id", account_id)
 
     try:
         try:
-            req = make_request(token)
             with urllib.request.urlopen(req, timeout=4) as response:
                 usage = json.loads(response.read().decode())
         except urllib.error.HTTPError as he:
-            if he.code == 401:
-                raise RuntimeError("token wygasł — uruchom 'codex', aby go odświeżyć") from he
+            code = he.code
+            he.close()
+            if code == 401:
+                raise RuntimeError("token wygasł — uruchom 'codex', aby go odświeżyć") from None
             raise
 
         res_data["usage"] = usage
@@ -407,61 +704,173 @@ def fetch_codex_quota(cache_ttl=0):
             res_data["plan_type"] = usage["plan_type"]
 
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(cache_file, "w") as f:
-                json.dump(res_data, f)
+            write_json_atomic(cache_file, res_data)
         except Exception:
             pass
         return res_data
     except Exception as e:
         if os.path.exists(cache_file):
             try:
-                with open(cache_file) as f:
+                mtime = os.path.getmtime(cache_file)
+                with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    data["stale"] = True
-                    return data
+                data["stale"] = True
+                data["age_seconds"] = int(now - mtime)
+                data["stale_error"] = str(e)
+                sanitize_expired_codex_windows(
+                    data.get("usage"), age_seconds=data["age_seconds"], now_ts=now
+                )
+                return data
             except Exception:
                 pass
         res_data["status"] = "error"
         res_data["error"] = f"Błąd API Codex: {e}"
         return res_data
 
+
 # -------------------------------------------------------------
 # 4. Google Antigravity (agy, agy2, agy3)
 # -------------------------------------------------------------
+def sanitize_agy_quota_entry(q_obj, age_seconds=0, now_ts=None):
+    """
+    Przelicza pojedyncze okno limitu Antigravity względem bieżącego czasu:
+    - używa bezwzględnego `reset_time` (a w razie jego braku `reset_in_seconds - age_seconds`),
+    - jeśli okno już się zresetowało od momentu zapisu cache, przywraca 100% i zdejmuje blokadę.
+    """
+    if not isinstance(q_obj, dict):
+        return q_obj
+    ref = time.time() if now_ts is None else now_ts
+    updated = dict(q_obj)
+
+    ts = parse_iso_timestamp(q_obj.get("reset_time"))
+    rem_sec = None
+    if ts is not None:
+        rem_sec = ts - ref
+    else:
+        raw_sec = q_obj.get("reset_in_seconds")
+        if isinstance(raw_sec, (int, float)) and raw_sec > 0:
+            rem_sec = float(raw_sec) - float(age_seconds or 0)
+
+    if rem_sec is not None:
+        if rem_sec <= 0:
+            updated["remaining_fraction"] = 1.0
+            updated["disabled"] = False
+            updated["reset_in_seconds"] = None
+        else:
+            updated["reset_in_seconds"] = int(rem_sec)
+    else:
+        updated["reset_in_seconds"] = None
+
+    return updated
+
+
+def sanitize_agy_data(cdata, age_seconds=0, now_ts=None):
+    if not isinstance(cdata, dict):
+        return cdata
+    quota = cdata.get("quota")
+    if not isinstance(quota, dict):
+        return cdata
+    ref = time.time() if now_ts is None else now_ts
+    new_quota = {}
+    for k, v in quota.items():
+        new_quota[k] = sanitize_agy_quota_entry(v, age_seconds=age_seconds, now_ts=ref)
+    out = dict(cdata)
+    out["quota"] = new_quota
+    return out
+
+
+def resolve_agy_binary():
+    local_bin = os.path.join(REAL_HOME, ".local", "bin", "agy")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    return shutil.which("agy")
+
+
+def select_agy_profiles(filter_target="all"):
+    if filter_target in ("agy", "agy2", "agy3"):
+        return [p for p in AGY_PROFILES if p["name"] == filter_target]
+    if filter_target not in ("all", "agy-all", "google"):
+        return []
+    selected = []
+    for prof in AGY_PROFILES:
+        cache_file = os.path.join(CACHE_DIR, f"{prof['name']}.json")
+        if not prof.get("optional") or os.path.isdir(prof["home"]) or os.path.exists(cache_file):
+            selected.append(prof)
+    return selected
+
+
 def probe_single_agy(profile, timeout=5.0):
+    if not os.path.isdir(profile["home"]):
+        return
+    agy_bin = resolve_agy_binary()
+    if not agy_bin:
+        return
+
     import pty
+
+    cache_file = os.path.join(CACHE_DIR, f"{profile['name']}.json")
+    prev_mtime = os.path.getmtime(cache_file) if os.path.exists(cache_file) else 0.0
+    started_at = time.time()
+
     master, slave = pty.openpty()
     env = os.environ.copy()
     env["HOME"] = profile["home"]
+    env["LIMITS_HOME"] = REAL_HOME
     env["TERM"] = "xterm-256color"
     for k in list(env.keys()):
         if k.startswith("ANTIGRAVITY_"):
             del env[k]
 
+    proc = None
     try:
         proc = subprocess.Popen(
-            [os.path.join(REAL_HOME, ".local", "bin", "agy")],
+            [agy_bin],
             stdin=slave,
             stdout=slave,
             stderr=slave,
             env=env,
-            close_fds=True
+            close_fds=True,
+            start_new_session=True,
         )
-        time.sleep(timeout)
-        proc.terminate()
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            proc.kill()
+        deadline = started_at + timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if os.path.exists(cache_file):
+                try:
+                    st = os.stat(cache_file)
+                    if st.st_size > 0 and st.st_mtime > max(prev_mtime, started_at - 0.05):
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.1)
     except Exception:
         pass
     finally:
-        try:
-            os.close(master)
-            os.close(slave)
-        except Exception:
-            pass
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        for fd in (master, slave):
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
 
 def probe_all_agy(profiles_to_probe):
     if not profiles_to_probe:
@@ -470,58 +879,68 @@ def probe_all_agy(profiles_to_probe):
         futures = [executor.submit(probe_single_agy, p) for p in profiles_to_probe]
         concurrent.futures.wait(futures)
 
-def fetch_agy_quotas(force_refresh=False, fast_mode=False, startup_mode=False):
+
+def fetch_agy_quotas(force_refresh=False, fast_mode=False, filter_target="all", quiet=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
     results = {}
+    profiles = select_agy_profiles(filter_target)
     profiles_needing_probe = []
 
-    now = time.time()
-    for prof in AGY_PROFILES:
+    for prof in profiles:
         cache_file = os.path.join(CACHE_DIR, f"{prof['name']}.json")
-        # Zawsze odświeżaj (chyba że --fast); brak cache też wymusza probe
         need_probe = (force_refresh or not fast_mode) or not os.path.exists(cache_file)
-
-        if need_probe and not fast_mode:
+        if need_probe and not fast_mode and os.path.isdir(prof["home"]):
             profiles_needing_probe.append(prof)
 
-    if profiles_needing_probe:
-        probe_names = ", ".join(p["name"] for p in profiles_needing_probe)
-        sys.stderr.write(f"\033[90m⏳ Odświeżam limity Antigravity ({probe_names})...\033[0m\r")
-        sys.stderr.flush()
+    if profiles_needing_probe and resolve_agy_binary():
+        if not quiet and sys.stderr.isatty():
+            probe_names = ", ".join(p["name"] for p in profiles_needing_probe)
+            sys.stderr.write(f"\033[90m⏳ Odświeżam limity Antigravity ({probe_names})...\033[0m\r")
+            sys.stderr.flush()
         probe_all_agy(profiles_needing_probe)
-        sys.stderr.write(" " * 60 + "\r")
-        sys.stderr.flush()
+        if not quiet and sys.stderr.isatty():
+            sys.stderr.write(" " * 64 + "\r")
+            sys.stderr.flush()
 
-    for prof in AGY_PROFILES:
+    now = time.time()
+    for prof in profiles:
         cache_file = os.path.join(CACHE_DIR, f"{prof['name']}.json")
         if os.path.exists(cache_file):
             try:
-                with open(cache_file) as f:
+                mtime = os.path.getmtime(cache_file)
+                age_seconds = max(0, int(now - mtime))
+                with open(cache_file, encoding="utf-8") as f:
                     cdata = json.load(f)
-                    mtime = os.path.getmtime(cache_file)
-                    results[prof["name"]] = {
-                        "status": "ok",
-                        "profile": prof,
-                        "data": cdata,
-                        "age_seconds": int(now - mtime)
-                    }
-                    continue
+                cdata = sanitize_agy_data(cdata, age_seconds=age_seconds, now_ts=now)
+                results[prof["name"]] = {
+                    "status": "ok",
+                    "profile": prof,
+                    "data": cdata,
+                    "age_seconds": age_seconds,
+                }
             except Exception as e:
                 results[prof["name"]] = {"status": "error", "profile": prof, "error": str(e)}
+        elif not os.path.isdir(prof["home"]):
+            results[prof["name"]] = {
+                "status": "error",
+                "profile": prof,
+                "error": f"Profil {prof['home']} nie jest skonfigurowany.",
+            }
         else:
             results[prof["name"]] = {
                 "status": "error",
                 "profile": prof,
-                "error": "Brak danych w cache. Uruchom z opcją --refresh."
+                "error": "Brak danych w cache. Uruchom z opcją --refresh.",
             }
 
     return results
 
+
 # -------------------------------------------------------------
-# Sort key: remaining % of ~7-day / weekly window (desc)
+# Sort key: remaining % of ~7-day / primary multi-day window (desc)
 # -------------------------------------------------------------
 def rem_7d_claude(res):
-    if not res or res.get("status") != "ok":
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
         return -1.0
     q7 = (res.get("usage") or {}).get("seven_day") or {}
     u7 = q7.get("utilization")
@@ -529,72 +948,117 @@ def rem_7d_claude(res):
         return -1.0
     return max(0.0, 100.0 - float(u7))
 
+
 def rem_7d_cursor(res):
     """Cursor ma cykl rozliczeniowy, nie okno 7d — używamy całkowitego % jako odpowiednika."""
-    if not res or res.get("status") != "ok":
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
         return -1.0
     tot_used = ((res.get("usage") or {}).get("planUsage") or {}).get("totalPercentUsed")
     if tot_used is None:
         return -1.0
     return max(0.0, 100.0 - float(tot_used))
 
+
 def rem_7d_codex(res):
-    if not res or res.get("status") != "ok":
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
         return -1.0
-    sw = ((res.get("usage") or {}).get("rate_limit") or {}).get("secondary_window") or {}
-    u_sw = sw.get("used_percent")
-    if u_sw is None:
+    rl = (res.get("usage") or {}).get("rate_limit") or {}
+    win = rl.get("secondary_window") or rl.get("primary_window") or {}
+    u = win.get("used_percent")
+    if u is None:
         return -1.0
-    return max(0.0, 100.0 - float(u_sw))
+    return max(0.0, 100.0 - float(u))
+
+
+def agy_3p_active(quota):
+    """Pule 3p-5h / 3p-weekly pokazujemy i bierzemy pod uwagę, gdy były używane lub są zablokowane."""
+    for key in ("3p-5h", "3p-weekly"):
+        q = quota.get(key) or {}
+        if q.get("disabled"):
+            return True
+        rem = q.get("remaining_fraction")
+        if rem is not None and float(rem) < 0.9995:
+            return True
+    return False
+
 
 def rem_7d_agy(res):
-    if not res or res.get("status") != "ok":
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
         return -1.0
     quota = (res.get("data") or {}).get("quota") or {}
-    gw_rem = (quota.get("gemini-weekly") or {}).get("remaining_fraction")
-    aw_rem = (quota.get("gemini-argon-wtu-weekly") or {}).get("remaining_fraction")
-    vals = [float(v) * 100.0 for v in (gw_rem, aw_rem) if v is not None]
+    keys = ["gemini-weekly", "gemini-argon-wtu-weekly"]
+    if agy_3p_active(quota):
+        keys.append("3p-weekly")
+    vals = []
+    for k in keys:
+        q = quota.get(k) or {}
+        if q.get("disabled"):
+            vals.append(0.0)
+        elif q.get("remaining_fraction") is not None:
+            vals.append(max(0.0, float(q["remaining_fraction"]) * 100.0))
     if not vals:
         return -1.0
     return min(vals)
 
-# -------------------------------------------------------------
-# Reset timeline (7d / weekly + agent cycle)
-# -------------------------------------------------------------
-def to_reset_seconds(value):
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        sec = int(value)
-        if sec > 1_000_000_000:
-            sec = max(0, sec - int(time.time()))
-        return max(0, sec)
-    return parse_iso_duration(value)
 
+# -------------------------------------------------------------
+# Reset timeline (7d / multi-day + agent cycle)
+# -------------------------------------------------------------
 def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, filter_target):
-    """Zbiera resety: limity 7-dniowe/weekly + odnowienie cyklu agenta."""
+    """Zbiera resety: limity wielodniowe/weekly + odnowienie cyklu agenta."""
     events = []
+    now = time.time()
 
-    if cursor_res and cursor_res.get("status") == "ok" and filter_target in ("all", "agent", "cursor"):
+    if (
+        cursor_res
+        and cursor_res.get("status") == "ok"
+        and not cursor_res.get("placeholder")
+        and filter_target in ("all", "agent", "cursor")
+    ):
         end_ms = (cursor_res.get("usage") or {}).get("billingCycleEnd")
         if end_ms:
-            sec = int(end_ms) / 1000.0 - time.time()
+            sec = int(end_ms) / 1000.0 - now
             if sec > 0:
                 events.append({"sec": sec, "name": "agent", "kind": "cykl", "color": BLUE})
 
-    if claude_res and claude_res.get("status") == "ok" and filter_target in ("all", "claude"):
-        q7 = ((claude_res.get("usage") or {}).get("seven_day") or {})
+    if (
+        claude_res
+        and claude_res.get("status") == "ok"
+        and not claude_res.get("placeholder")
+        and filter_target in ("all", "claude")
+    ):
+        q7 = (claude_res.get("usage") or {}).get("seven_day") or {}
         u7 = q7.get("utilization")
-        sec = to_reset_seconds(q7.get("resets_at"))
+        sec = to_reset_seconds(q7.get("resets_at"), now_ts=now)
         if sec and sec > 0 and (u7 is None or float(u7) > 0.1):
             events.append({"sec": float(sec), "name": "claude", "kind": "7d", "color": MAGENTA})
 
-    if codex_res and codex_res.get("status") == "ok" and filter_target in ("all", "codex", "openai"):
-        sw = ((codex_res.get("usage") or {}).get("rate_limit") or {}).get("secondary_window") or {}
-        u_sw = sw.get("used_percent")
-        sec = to_reset_seconds(sw.get("reset_after_seconds") or sw.get("reset_at"))
-        if sec and sec > 0 and (u_sw is None or float(u_sw) > 0.1):
-            events.append({"sec": float(sec), "name": "codex", "kind": "7d", "color": GREEN})
+    if (
+        codex_res
+        and codex_res.get("status") == "ok"
+        and not codex_res.get("placeholder")
+        and filter_target in ("all", "codex", "openai")
+    ):
+        rl = (codex_res.get("usage") or {}).get("rate_limit") or {}
+        age = codex_res.get("age_seconds", 0)
+        sw = rl.get("secondary_window")
+        pw = rl.get("primary_window")
+        target_win = None
+        kind = "7d"
+        if isinstance(sw, dict) and sw:
+            target_win = sw
+            wsec = int(sw.get("limit_window_seconds") or 604800)
+            if wsec >= 86400:
+                kind = f"{wsec // 86400}d"
+        elif isinstance(pw, dict) and int(pw.get("limit_window_seconds") or 0) >= 86400:
+            target_win = pw
+            kind = f"{int(pw['limit_window_seconds']) // 86400}d"
+
+        if target_win:
+            u = target_win.get("used_percent")
+            rem_sec = codex_window_remaining_seconds(target_win, age_seconds=age, now_ts=now)
+            if rem_sec and rem_sec > 0 and (u is None or float(u) > 0.1):
+                events.append({"sec": float(rem_sec), "name": "codex", "kind": kind, "color": GREEN})
 
     for a_name in ("agy", "agy2", "agy3"):
         if a_name not in (agy_res or {}):
@@ -602,17 +1066,19 @@ def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, fi
         if filter_target not in ("all", "agy-all", "google") and filter_target != a_name:
             continue
         res = agy_res[a_name]
-        if res.get("status") != "ok":
+        if res.get("status") != "ok" or res.get("placeholder"):
             continue
         quota = (res.get("data") or {}).get("quota") or {}
-        gw = quota.get("gemini-weekly") or {}
-        aw = quota.get("gemini-argon-wtu-weekly") or {}
+        weekly_keys = ["gemini-weekly", "gemini-argon-wtu-weekly"]
+        if agy_3p_active(quota):
+            weekly_keys.append("3p-weekly")
 
         candidates = []
-        for q_obj in (gw, aw):
+        for key in weekly_keys:
+            q_obj = quota.get(key) or {}
             rem = q_obj.get("remaining_fraction")
-            sec = to_reset_seconds(q_obj.get("reset_in_seconds"))
-            if sec and sec > 0 and rem is not None and float(rem) < 0.999:
+            sec = q_obj.get("reset_in_seconds")
+            if sec and sec > 0 and (q_obj.get("disabled") or (rem is not None and float(rem) < 0.999)):
                 candidates.append(float(sec))
 
         if candidates:
@@ -620,6 +1086,7 @@ def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, fi
 
     events.sort(key=lambda e: e["sec"])
     return events
+
 
 def print_reset_timeline(events, axis_width=56):
     if not events:
@@ -638,22 +1105,19 @@ def print_reset_timeline(events, axis_width=56):
         for i in range(n)
     ]
 
-    # Wagi luk (skala log) — od „teraz” do pierwszego, między resetami, na końcu
     secs = [e["sec"] for e in events]
     weights = [math.log1p(secs[0])]
     for i in range(1, n):
         weights.append(max(0.15, math.log1p(secs[i]) - math.log1p(secs[i - 1])))
     weights.append(0.4)
 
-    min_gaps = 1  # min. 1 znak między kolumnami / na brzegach gdy starczy miejsca
+    min_gaps = 1
     needed = sum(col_w) + min_gaps * (n + 1)
     width = max(axis_width, needed)
     extra = width - sum(col_w)
     wsum = sum(weights) or 1.0
-    # largest remainder: najpierw floor, potem rozdaj resztę
     exact = [extra * (w / wsum) for w in weights]
     gaps = [int(x) for x in exact]
-    # gwarantuj min. 1 na lukę jeśli extra starczy
     if extra >= n + 1:
         for i in range(n + 1):
             if gaps[i] < 1:
@@ -669,7 +1133,6 @@ def print_reset_timeline(events, axis_width=56):
     for k in range(leftover):
         gaps[order[k % (n + 1)]] += 1
 
-    # Pozycje markerów = środek kolumny
     positions = []
     cursor = gaps[0]
     for i in range(n):
@@ -701,7 +1164,6 @@ def print_reset_timeline(events, axis_width=56):
     times = place_in_cols(time_labels)
     kinds = place_in_cols(kind_labels)
 
-    # Kolorowe nazwy
     name_buf = [" "] * width
     name_spans = []
     c = gaps[0]
@@ -735,11 +1197,13 @@ def print_reset_timeline(events, axis_width=56):
     print(f"{pad}{''.join(colored)}")
     print(f"{pad}{DIM}{kinds}{RESET}")
 
+
 # -------------------------------------------------------------
 # Formatted Output
 # -------------------------------------------------------------
 def print_separator():
     print(f"{DIM}{'─' * 66}{RESET}")
+
 
 def print_banner(subtitle=None, tight=False):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -749,56 +1213,10 @@ def print_banner(subtitle=None, tight=False):
     else:
         print(f"\n{BOLD}{CYAN}=== POZOSTAŁE LIMITY AGENTÓW AI ==={RESET} {DIM}({now_str}){RESET}{extra}\n")
 
+
 def print_loading_row(label):
     print(f"  • {label:<19} {render_bar(None)} {DIM}  …%{RESET} {DIM}ładowanie…{RESET}")
 
-def read_json_cache(filename):
-    path = os.path.join(CACHE_DIR, filename)
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        data["age_seconds"] = int(time.time() - os.path.getmtime(path))
-        data["from_cache"] = True
-        return data
-    except Exception:
-        return None
-
-def placeholder_claude():
-    return {"status": "ok", "placeholder": True, "agent": "claude", "account": "…"}
-
-def placeholder_cursor():
-    return {"status": "ok", "placeholder": True, "agent": "agent", "account": "…"}
-
-def placeholder_codex():
-    return {"status": "ok", "placeholder": True, "agent": "codex", "account": "…"}
-
-def placeholder_agy(prof):
-    return {
-        "status": "ok",
-        "placeholder": True,
-        "profile": prof,
-        "data": {},
-        "age_seconds": None,
-    }
-
-def load_startup_snapshot():
-    """Natychmiastowy snapshot: cache albo placeholdery — zero sieci."""
-    claude_res = read_json_cache("claude_quota.json")
-    if claude_res:
-        sanitize_expired_claude_windows(claude_res.get("usage"))
-    else:
-        claude_res = placeholder_claude()
-    cursor_res = read_json_cache("cursor_quota.json") or placeholder_cursor()
-    codex_res = read_json_cache("codex_quota.json") or placeholder_codex()
-    agy_res = fetch_agy_quotas(fast_mode=True)
-    for prof in AGY_PROFILES:
-        if prof["name"] not in agy_res or agy_res[prof["name"]].get("status") != "ok":
-            agy_res[prof["name"]] = placeholder_agy(prof)
-        else:
-            agy_res[prof["name"]]["from_cache"] = True
-    return claude_res, cursor_res, codex_res, agy_res
 
 def weekly_limit_exhausted(used_pct):
     """True gdy okno 7d/weekly jest wyczerpane — wtedy krótsze okno i tak nie działa."""
@@ -806,12 +1224,21 @@ def weekly_limit_exhausted(used_pct):
         return False
     return float(used_pct) >= 100.0
 
+
 def display_claude(res):
-    acc_label = shorten_account(res.get('account', 'Claude Pro'))
-    stale_note = ""
-    if res.get("stale"):
-        age_str = format_age(res.get("age_seconds"))
-        stale_note = f" · {YELLOW}cache ({age_str}) — błąd odświeżania{RESET}{DIM}"
+    email = res.get("email")
+    plan_label = res.get("plan_label") or "Claude Pro"
+    acc = res.get("account")
+    parts = []
+    if email:
+        parts.append(shorten_account(email))
+    elif acc and "@" in acc:
+        parts.append(shorten_account(acc))
+    if plan_label:
+        parts.append(plan_label)
+    acc_label = " · ".join(parts) if parts else ("…" if res.get("placeholder") else "Claude Pro")
+    stale_note = format_stale_note(res)
+
     print(f"{BOLD}{MAGENTA}🤖 claude{RESET} {DIM}(Claude Code CLI · {acc_label}{stale_note}){RESET}")
     if res.get("placeholder"):
         print_loading_row("Limit 5-godzinny:")
@@ -826,7 +1253,6 @@ def display_claude(res):
     q7 = usage.get("seven_day") or {}
     u5 = q5.get("utilization")
     u7 = q7.get("utilization")
-    # Przy wyczerpanym 7d pokaż ZABLOKOWANY (jak w agy), nawet gdy % 5h > 0
     blocked_by_weekly = weekly_limit_exhausted(u7) or bool(q5.get("locked_reason"))
 
     if blocked_by_weekly:
@@ -845,9 +1271,11 @@ def display_claude(res):
         reset_label = f" {DIM}(reset: {reset7_str}){RESET}" if reset7_str else ""
         print(f"  • Limit 7-dniowy:     {render_bar(rem7)} {col7}{BOLD}{rem7:5.1f}%{RESET} pozostało {DIM}(zużyto {u7:.1f}%){RESET}{reset_label}")
 
+
 def display_cursor(res):
-    acc_label = shorten_account(res.get('account', 'Cursor Pro'))
-    print(f"{BOLD}{BLUE}⚡ agent{RESET} {DIM}(Cursor CLI · {acc_label}){RESET}")
+    acc_label = shorten_account(res.get("account", "Cursor Pro"))
+    stale_note = format_stale_note(res)
+    print(f"{BOLD}{BLUE}⚡ agent{RESET} {DIM}(Cursor CLI · {acc_label}{stale_note}){RESET}")
     if res.get("placeholder"):
         print_loading_row("Całkowite użycie:")
         print_loading_row("Modele Auto:")
@@ -867,20 +1295,27 @@ def display_cursor(res):
     cycle_str = ""
     if end_ms:
         try:
-            end_sec = int(end_ms) / 1000
+            end_sec = int(end_ms) / 1000.0
             diff = end_sec - time.time()
-            days = int(diff // 86400)
-            end_date = datetime.fromtimestamp(end_sec).strftime("%d.%m.%Y")
-            cycle_str = f" {DIM}(odnowienie: {end_date}, za {days} dni){RESET}"
+            if diff > 0:
+                end_date = datetime.fromtimestamp(end_sec).strftime("%d.%m.%Y")
+                days = int(diff // 86400)
+                when_str = f"za {days} dni" if days >= 2 else f"za {format_relative_seconds(diff)}"
+                cycle_str = f" {DIM}(odnowienie: {end_date}, {when_str}){RESET}"
         except Exception:
             pass
 
     if tot_used is not None:
         rem_tot = max(0.0, 100.0 - float(tot_used))
         col_tot = color_for_remaining(rem_tot)
-        tot_spend = plan.get("totalSpend", 0) / 100
-        limit_spend = (plan.get("limit") or plan.get("includedSpend", 0)) / 100
-        spend_str = f" {DIM}(${tot_spend:.2f} / ${limit_spend:.2f}){RESET}"
+        limit_cents = plan.get("limit") if plan.get("limit") is not None else plan.get("includedSpend", 0)
+        if plan.get("totalSpend") is not None:
+            spend_cents = plan["totalSpend"]
+        elif plan.get("limit") is not None and plan.get("remaining") is not None:
+            spend_cents = max(0, plan["limit"] - plan["remaining"])
+        else:
+            spend_cents = 0
+        spend_str = f" {DIM}(${spend_cents / 100:.2f} / ${(limit_cents or 0) / 100:.2f}){RESET}"
         print(f"  • {'Całkowite użycie:':<19} {render_bar(rem_tot)} {col_tot}{BOLD}{rem_tot:5.1f}%{RESET} pozostało {DIM}(zużyto {tot_used:.1f}%){RESET}{spend_str}{cycle_str}")
 
     if auto_used is not None:
@@ -892,6 +1327,7 @@ def display_cursor(res):
         rem_api = max(0.0, 100.0 - float(api_used))
         col_api = color_for_remaining(rem_api)
         print(f"  • {'Modele API (Named):':<19} {render_bar(rem_api)} {col_api}{BOLD}{rem_api:5.1f}%{RESET} pozostało {DIM}(zużyto {api_used:.1f}%){RESET}")
+
 
 def display_codex(res):
     email = res.get("email")
@@ -906,8 +1342,9 @@ def display_codex(res):
     if plan:
         parts.append(f"ChatGPT {plan.capitalize()}")
     acc_label = " · ".join(parts) if parts else ("…" if res.get("placeholder") else "Codex")
+    stale_note = format_stale_note(res)
 
-    print(f"{BOLD}{GREEN}🧠 codex{RESET} {DIM}(Codex CLI · {acc_label}){RESET}")
+    print(f"{BOLD}{GREEN}🧠 codex{RESET} {DIM}(Codex CLI · {acc_label}{stale_note}){RESET}")
     if res.get("placeholder"):
         print_loading_row("Limit 5-godzinny:")
         print_loading_row("Limit 7-dniowy:")
@@ -918,43 +1355,56 @@ def display_codex(res):
 
     usage = res.get("usage", {})
     rate_limit = usage.get("rate_limit") or {}
+    age = res.get("age_seconds", 0)
+    now = time.time()
 
     pw = rate_limit.get("primary_window") or {}
     sw = rate_limit.get("secondary_window") or {}
     u_pw = pw.get("used_percent")
     u_sw = sw.get("used_percent")
-    # API bywa niespójne: primary ma jeszcze %, a secondary=100 — wtedy 5h i tak nie działa
     blocked_by_weekly = weekly_limit_exhausted(u_sw)
 
-    win_sec_pw = pw.get("limit_window_seconds", 18000)
-    win_hrs = win_sec_pw // 3600 if win_sec_pw else 5
-    lbl_pw = f"Limit {win_hrs}-godzinny:"
+    lbl_pw = format_window_label(pw.get("limit_window_seconds"), default_hours=5)
 
     if blocked_by_weekly and (u_pw is not None or u_sw is not None):
         print(f"  • {lbl_pw:<19} {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit 7-dniowy wyczerpany){RESET}")
     elif u_pw is not None:
         rem_pw = max(0.0, 100.0 - float(u_pw))
         col_pw = color_for_remaining(rem_pw)
-        sec_pw = pw.get("reset_after_seconds") or pw.get("reset_at")
-        rst_pw = format_reset_time(sec_pw)
+        rem_sec_pw = codex_window_remaining_seconds(pw, age_seconds=age, now_ts=now)
+        rst_pw = format_reset_time(rem_sec_pw) if rem_sec_pw and rem_sec_pw > 0 else ""
         rst_label = f" {DIM}(reset: {rst_pw}){RESET}" if rst_pw else ""
         print(f"  • {lbl_pw:<19} {render_bar(rem_pw)} {col_pw}{BOLD}{rem_pw:5.1f}%{RESET} pozostało {DIM}(zużyto {u_pw:.1f}%){RESET}{rst_label}")
 
     if u_sw is not None:
         rem_sw = max(0.0, 100.0 - float(u_sw))
         col_sw = color_for_remaining(rem_sw)
-        sec_sw = sw.get("reset_after_seconds") or sw.get("reset_at")
-        rst_sw = format_reset_time(sec_sw)
+        rem_sec_sw = codex_window_remaining_seconds(sw, age_seconds=age, now_ts=now)
+        rst_sw = format_reset_time(rem_sec_sw) if rem_sec_sw and rem_sec_sw > 0 else ""
         rst_label = f" {DIM}(reset: {rst_sw}){RESET}" if rst_sw else ""
-        win_sec = sw.get("limit_window_seconds", 604800)
-        win_days = win_sec // 86400 if win_sec else 7
-        lbl = f"Limit {win_days}-dniowy:"
-        print(f"  • {lbl:<19} {render_bar(rem_sw)} {col_sw}{BOLD}{rem_sw:5.1f}%{RESET} pozostało {DIM}(zużyto {u_sw:.1f}%){RESET}{rst_label}")
+        lbl_sw = format_window_label(sw.get("limit_window_seconds", 604800), default_hours=168)
+        print(f"  • {lbl_sw:<19} {render_bar(rem_sw)} {col_sw}{BOLD}{rem_sw:5.1f}%{RESET} pozostało {DIM}(zużyto {u_sw:.1f}%){RESET}{rst_label}")
 
     credits = usage.get("credits") or {}
     if credits.get("has_credits"):
         bal = credits.get("balance", "0")
         print(f"  • {'Kredyty:':<19} {GREEN}{bal}{RESET}")
+
+
+def print_agy_row(label, q_obj, blocked_by_weekly=False):
+    if not isinstance(q_obj, dict) or not q_obj:
+        return
+    disabled = bool(q_obj.get("disabled", False)) or blocked_by_weekly
+    rem = q_obj.get("remaining_fraction")
+    sec = q_obj.get("reset_in_seconds")
+    if disabled:
+        print(f"  • {label:<19} {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit tygodniowy wyczerpany){RESET}")
+    elif rem is not None:
+        pct = max(0.0, min(100.0, float(rem) * 100.0))
+        col = color_for_remaining(pct)
+        rst = f" {DIM}(reset: za {format_relative_seconds(sec)}){RESET}" if sec and sec > 0 else ""
+        print(f"  • {label:<19} {render_bar(pct)} {col}{BOLD}{pct:5.1f}%{RESET} pozostało {DIM}(zużyto {100.0 - pct:.1f}%){RESET}{rst}")
+
 
 def display_antigravity(name, res):
     prof = res.get("profile", {})
@@ -967,57 +1417,40 @@ def display_antigravity(name, res):
     if res.get("placeholder"):
         print_loading_row("Gemini 5h:")
         print_loading_row("Gemini 7d (weekly):")
-        print_loading_row("Argon 7d (weekly):")
         return
     if res.get("status") != "ok":
         print(f"  {RED}Błąd: {res.get('error')}{RESET}")
         return
 
-    data = res.get("data", {})
-    quota = data.get("quota", {})
+    quota = (res.get("data") or {}).get("quota") or {}
 
-    # Gemini weekly
     gw = quota.get("gemini-weekly") or {}
-    gw_disabled = gw.get("disabled", False)
     gw_rem = gw.get("remaining_fraction")
-    gw_sec = gw.get("reset_in_seconds")
-    gw_exhausted = gw_disabled or (gw_rem is not None and float(gw_rem) <= 0.0)
+    gw_exhausted = bool(gw.get("disabled")) or (gw_rem is not None and float(gw_rem) <= 0.0)
 
-    # Gemini 5h
-    g5 = quota.get("gemini-5h") or {}
-    g5_disabled = g5.get("disabled", False) or gw_exhausted
-    g5_rem = g5.get("remaining_fraction")
-    g5_sec = g5.get("reset_in_seconds")
+    print_agy_row("Gemini 5h:", quota.get("gemini-5h"), blocked_by_weekly=gw_exhausted)
+    print_agy_row("Gemini 7d (weekly):", gw)
+    print_agy_row("Argon 7d (weekly):", quota.get("gemini-argon-wtu-weekly"))
 
-    if g5_disabled:
-        print(f"  • Gemini 5h:          {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit tygodniowy wyczerpany){RESET}")
-    elif g5_rem is not None:
-        g5_pct = g5_rem * 100.0
-        g5_col = color_for_remaining(g5_pct)
-        g5_rst = f" {DIM}(reset: za {format_relative_seconds(g5_sec)}){RESET}" if g5_sec else ""
-        print(f"  • Gemini 5h:          {render_bar(g5_pct)} {g5_col}{BOLD}{g5_pct:5.1f}%{RESET} pozostało {DIM}(zużyto {100-g5_pct:.1f}%){RESET}{g5_rst}")
+    if agy_3p_active(quota):
+        tp_w = quota.get("3p-weekly") or {}
+        tp_w_rem = tp_w.get("remaining_fraction")
+        tp_w_exhausted = bool(tp_w.get("disabled")) or (tp_w_rem is not None and float(tp_w_rem) <= 0.0)
+        print_agy_row("3P (Claude/GPT) 5h:", quota.get("3p-5h"), blocked_by_weekly=tp_w_exhausted)
+        print_agy_row("3P (Claude/GPT) 7d:", tp_w)
 
-    if gw_rem is not None:
-        gw_pct = gw_rem * 100.0
-        gw_col = color_for_remaining(gw_pct)
-        gw_rst = f" {DIM}(reset: za {format_relative_seconds(gw_sec)}){RESET}" if gw_sec else ""
-        print(f"  • Gemini 7d (weekly): {render_bar(gw_pct)} {gw_col}{BOLD}{gw_pct:5.1f}%{RESET} pozostało {DIM}(zużyto {100-gw_pct:.1f}%){RESET}{gw_rst}")
 
-    # Argon weekly
-    aw = quota.get("gemini-argon-wtu-weekly") or {}
-    aw_disabled = aw.get("disabled", False)
-    aw_rem = aw.get("remaining_fraction")
-    aw_sec = aw.get("reset_in_seconds")
-    if aw_disabled:
-        print(f"  • Argon 7d (weekly):  {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit tygodniowy wyczerpany){RESET}")
-    elif aw_rem is not None:
-        aw_pct = aw_rem * 100.0
-        aw_col = color_for_remaining(aw_pct)
-        aw_rst = f" {DIM}(reset: za {format_relative_seconds(aw_sec)}){RESET}" if aw_sec else ""
-        print(f"  • Argon 7d (weekly):  {render_bar(aw_pct)} {aw_col}{BOLD}{aw_pct:5.1f}%{RESET} pozostało {DIM}(zużyto {100-aw_pct:.1f}%){RESET}{aw_rst}")
-
-def render_report(claude_res, cursor_res, codex_res, agy_res, filter_target="all",
-                  subtitle=None, show_hint=True, refreshing_note=None, tight=False):
+def render_report(
+    claude_res,
+    cursor_res,
+    codex_res,
+    agy_res,
+    filter_target="all",
+    subtitle=None,
+    show_hint=True,
+    footer_note=None,
+    tight=False,
+):
     """Renderuje pełny raport na stdout."""
     should_cursor = filter_target in ("all", "agent", "cursor")
     should_claude = filter_target in ("all", "claude")
@@ -1033,7 +1466,9 @@ def render_report(claude_res, cursor_res, codex_res, agy_res, filter_target="all
     if should_codex and codex_res:
         entries.append((rem_7d_codex(codex_res), lambda: display_codex(codex_res)))
     for a_name in ("agy", "agy2", "agy3"):
-        if a_name in (agy_res or {}) and (filter_target in ("all", "agy-all", "google") or filter_target == a_name):
+        if a_name in (agy_res or {}) and (
+            filter_target in ("all", "agy-all", "google") or filter_target == a_name
+        ):
             res = agy_res[a_name]
             entries.append((rem_7d_agy(res), lambda n=a_name, r=res: display_antigravity(n, r)))
 
@@ -1052,12 +1487,17 @@ def render_report(claude_res, cursor_res, codex_res, agy_res, filter_target="all
     )
     if reset_events:
         print_reset_timeline(reset_events)
-        print()
+        if not tight or footer_note:
+            print()
 
-    if refreshing_note:
-        print(f"{YELLOW}⏳ {refreshing_note}{RESET}")
+    if footer_note:
+        print(footer_note)
     elif show_hint:
-        print(f"\n{DIM}Wskazówka: Użyj '{BOLD}limits -r{RESET}{DIM}' aby wymusić odświeżenie Antigravity, lub '{BOLD}limits <nazwa>{RESET}{DIM}' aby sprawdzić jednego agenta.{RESET}\n")
+        print(
+            f"\n{DIM}Wskazówka: Użyj '{BOLD}limits -r{RESET}{DIM}' aby wymusić odświeżenie Antigravity, "
+            f"'{BOLD}wlimits{RESET}{DIM}' do podglądu na żywo, lub '{BOLD}limits <nazwa>{RESET}{DIM}' dla jednego agenta.{RESET}\n"
+        )
+
 
 def capture_report(*args, **kwargs):
     buf = io.StringIO()
@@ -1069,37 +1509,35 @@ def capture_report(*args, **kwargs):
         sys.stdout = old
     return buf.getvalue()
 
-def text_to_lines(text):
-    if text.endswith("\n"):
-        text = text[:-1]
-    return text.split("\n")
 
-def pad_lines(lines, height):
-    lines = list(lines)
-    if len(lines) < height:
-        lines.extend([""] * (height - len(lines)))
-    else:
-        lines = lines[:height]
-    return lines
-
-def fetch_all_live(filter_target="all", force_agy_refresh=True, skip_agy_probe=False):
+def fetch_all_live(filter_target="all", force_agy_refresh=True, skip_agy_probe=False, quiet_agy=False):
     should_fetch_claude = filter_target in ("all", "claude")
     should_fetch_cursor = filter_target in ("all", "agent", "cursor")
     should_fetch_codex = filter_target in ("all", "codex", "openai")
     should_fetch_agy = filter_target in ("all", "agy", "agy2", "agy3", "agy-all", "google")
 
-    # skip_agy_probe: watch co minutę. Claude/Cursor/Codex to jedno HTTP,
-    # Antigravity to start binarki, 5 s czekania i kill — tego nie rób w pętli.
+    # skip_agy_probe: podgląd ciągły co minutę. Claude/Cursor/Codex to jedno HTTP,
+    # Antigravity to start binarki na PTY — w pętli czytamy jego cache (który i tak
+    # odświeża na bieżąco statusline.py aktywnej sesji), a probe robimy na żądanie ('r').
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         future_claude = executor.submit(fetch_claude_quota, cache_ttl=0) if should_fetch_claude else None
-        future_cursor = executor.submit(fetch_cursor_quota, cache_ttl=0) if should_fetch_cursor else None
+        future_cursor = (
+            executor.submit(fetch_cursor_quota, cache_ttl=0, force_refresh=force_agy_refresh and not skip_agy_probe)
+            if should_fetch_cursor
+            else None
+        )
         future_codex = executor.submit(fetch_codex_quota, cache_ttl=0) if should_fetch_codex else None
-        future_agy = executor.submit(
-            fetch_agy_quotas,
-            force_refresh=force_agy_refresh and not skip_agy_probe,
-            fast_mode=skip_agy_probe,
-            startup_mode=False,
-        ) if should_fetch_agy else None
+        future_agy = (
+            executor.submit(
+                fetch_agy_quotas,
+                force_refresh=force_agy_refresh and not skip_agy_probe,
+                fast_mode=skip_agy_probe,
+                filter_target=filter_target,
+                quiet=quiet_agy,
+            )
+            if should_fetch_agy
+            else None
+        )
 
         claude_res = future_claude.result() if future_claude else None
         cursor_res = future_cursor.result() if future_cursor else None
@@ -1108,381 +1546,357 @@ def fetch_all_live(filter_target="all", force_agy_refresh=True, skip_agy_probe=F
 
     return claude_res, cursor_res, codex_res, agy_res
 
-def resolve_tty_path():
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            if stream.isatty():
-                return os.ttyname(stream.fileno())
-        except Exception:
-            pass
-    if os.path.exists("/dev/tty"):
-        return "/dev/tty"
-    return None
 
-def print_lines(lines):
-    for line in lines:
-        # jawne UTF-8 na stdout (unikamy krzaczków przy podmianie)
-        sys.stdout.buffer.write((line + "\n").encode("utf-8", errors="replace"))
-    sys.stdout.buffer.flush()
+# -------------------------------------------------------------
+# Native Watch Mode (`limits -w` / `wlimits`)
+# -------------------------------------------------------------
+# Własna pętla na alternate screen (\033[?1049h) zamiast `watch -c`:
+# ncurses w `watch` wysyła sekwencje OSC 4 nadpisujące paletę kolorów terminala
+# (np. motyw Citruszest w Ghostty) surowymi kolorami VGA.
+def load_cached_snapshot(filter_target="all"):
+    """Błyskawiczny odczyt z dysku (0 ms sieci) na pierwszą klatkę trybu watch."""
+    now = time.time()
 
-def query_cursor_pos(fd):
-    """Zwraca (row, col) z terminala albo None."""
-    import re
-    import termios
-    import tty as tty_mod
-
-    old = termios.tcgetattr(fd)
-    try:
-        tty_mod.setcbreak(fd)
-        termios.tcflush(fd, termios.TCIFLUSH)
-        os.write(fd, b"\x1b[6n")
-        buf = b""
-        while True:
-            chunk = os.read(fd, 1)
-            if not chunk:
-                break
-            buf += chunk
-            if chunk == b"R":
-                break
-            if len(buf) > 32:
-                break
-        m = re.search(rb"\x1b\[(\d+);(\d+)R", buf)
-        if not m:
+    def read_cached(filename, sanitizer):
+        path = os.path.join(CACHE_DIR, filename)
+        if not os.path.exists(path):
             return None
-        return int(m.group(1)), int(m.group(2))
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-
-def run_lsd_to_tty(tty_fd=None):
-    """
-    Uruchamia lsd na prawdziwym TTY (siatka + ikony).
-    Bez TTY lsd wpada w tryb 1-kolumnowy jak zwykłe ls.
-    """
-    cmd = ["lsd", "--color", "always", "--icon", "always"]
-    kwargs = {"cwd": os.getcwd()}
-    if tty_fd is not None:
-        kwargs["stdin"] = subprocess.DEVNULL
-        kwargs["stdout"] = tty_fd
-        kwargs["stderr"] = tty_fd
-    # else: dziedzicz stdout/stderr (musi być TTY)
-    try:
-        subprocess.run(cmd, **kwargs, check=False)
-    except FileNotFoundError:
-        fallback = ["ls"]
-        if tty_fd is not None:
-            subprocess.run(fallback, cwd=os.getcwd(), stdout=tty_fd, stderr=tty_fd, check=False)
-        else:
-            subprocess.run(fallback, cwd=os.getcwd(), check=False)
-
-def run_ls_and_count():
-    """Uruchamia lsd na TTY; zwraca liczbę wizualnych linii."""
-    tty_path = resolve_tty_path()
-    before = None
-    fd = None
-    if tty_path:
         try:
-            fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)
-            before = query_cursor_pos(fd)
+            mtime = os.path.getmtime(path)
+            age = max(0, int(now - mtime))
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            data["age_seconds"] = age
+            sanitizer(data, age)
+            return data
         except Exception:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except Exception:
-                    pass
-                fd = None
+            return None
 
-    try:
-        if fd is not None:
-            run_lsd_to_tty(tty_fd=fd)
-        elif sys.stdout.isatty():
-            run_lsd_to_tty(tty_fd=None)
-        else:
-            # Ostateczność: pipe (bez siatki)
-            out = subprocess.check_output(
-                ["lsd", "--color", "always", "--icon", "always"],
-                cwd=os.getcwd(),
-                stderr=subprocess.DEVNULL,
-            )
-            sys.stdout.buffer.write(out)
-            if out and not out.endswith(b"\n"):
-                sys.stdout.buffer.write(b"\n")
-                out += b"\n"
-            sys.stdout.buffer.flush()
-            return out.count(b"\n")
-    finally:
-        after = None
-        if fd is not None:
-            try:
-                after = query_cursor_pos(fd)
-            except Exception:
-                pass
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-
-    if before and after:
-        return max(0, after[0] - before[0])
-    return 0
-
-def layout_still_stable(tty_path, start_row, height, ls_lines, expected_prompt_row, term_rows_at_start):
-    """
-    True = wolno nadpisać blok w miejscu.
-    False = terminal się zescrollował / zmienił rozmiar / prompt nie jest tam gdzie był
-            → pomiń update (zostaw cache na ekranie).
-    """
-    try:
-        term_rows = os.get_terminal_size().lines
-    except Exception:
-        term_rows = term_rows_at_start
-
-    # Zmiana wysokości okna albo blok już nie mieści się na ekranie
-    if term_rows_at_start and abs(term_rows - term_rows_at_start) > 1:
-        return False
-    if start_row + height + ls_lines > term_rows:
-        return False
-
-    fd = None
-    try:
-        fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)
-        pos = query_cursor_pos(fd)
-    except Exception:
-        return False
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-
-    if not pos:
-        return False
-
-    row, _col = pos
-
-    # Kursor powinien być w okolicy promptu (pod ls), nie wyżej w raporcie
-    if row < start_row + height:
-        return False
-
-    # Zescrollowanie / dodatkowy output / clear → prompt w innym rzędzie
-    if expected_prompt_row > 0 and abs(row - expected_prompt_row) > 3:
-        return False
-
-    return True
-
-def replace_report_inplace(tty_path, start_row, height, new_lines):
-    """Nadpisuje blok raportu od start_row (1-indexed), dokładnie height linii."""
-    new_lines = pad_lines(new_lines, height)
-    fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY)
-    try:
-        # Zapisz kursor użytkownika bez czytania z TTY (nie kradnie znaków z klawiatury)
-        os.write(fd, b"\x1b7")
-        os.write(fd, f"\x1b[{start_row};1H".encode("ascii"))
-        for line in new_lines:
-            os.write(fd, b"\r\x1b[2K")
-            os.write(fd, line.encode("utf-8", errors="replace"))
-            os.write(fd, b"\n")
-        os.write(fd, b"\x1b8")
-    finally:
-        os.close(fd)
-
-def write_lines_to_fd(fd, lines):
-    for line in lines:
-        os.write(fd, line.encode("utf-8", errors="replace"))
-        os.write(fd, b"\n")
-
-def redraw_full_and_nudge_shell(tty_path, new_lines, shell_pid):
-    """Gdy raport nie mieści się w oknie: wyczyść ekran, wypisz wszystko od zera, odśwież prompt."""
-    fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)
-    try:
-        os.write(fd, b"\x1b[H\x1b[2J")
-        write_lines_to_fd(fd, new_lines)
-        run_lsd_to_tty(tty_fd=fd)
-    finally:
-        os.close(fd)
-    if shell_pid > 0:
-        try:
-            os.kill(shell_pid, signal.SIGUSR1)
-        except Exception:
-            pass
-
-def run_startup():
-    """
-    Placeholder/cache od razu; odświeżenie w tle nadpisuje ten sam blok.
-    Czyści ekran na starcie, żeby layout był przewidywalny.
-    """
-    claude_res, cursor_res, codex_res, agy_res = load_startup_snapshot()
-    has_any_cache = any([
-        not (claude_res or {}).get("placeholder"),
-        not (cursor_res or {}).get("placeholder"),
-        not (codex_res or {}).get("placeholder"),
-        any(not (agy_res.get(n) or {}).get("placeholder") for n in ("agy", "agy2", "agy3")),
-    ])
-    subtitle = "· cache · odświeżanie…" if has_any_cache else "· ładowanie…"
-    report = capture_report(
-        claude_res, cursor_res, codex_res, agy_res,
-        filter_target="all",
-        subtitle=subtitle,
-        show_hint=False,
-        refreshing_note="Odświeżanie w tle… możesz już pisać",
-        tight=True,
+    claude_res = (
+        read_cached(
+            "claude_quota.json",
+            lambda d, _a: sanitize_expired_claude_windows(d.get("usage"), now_ts=now),
+        )
+        or {"status": "ok", "placeholder": True, "agent": "claude"}
+        if filter_target in ("all", "claude")
+        else None
     )
-    lines = text_to_lines(report)
-    # Mały zapas gdy świeży raport ma o 1–2 linie więcej (timeline itd.)
-    height = len(lines) + 2
-    lines = pad_lines(lines, height)
+    cursor_res = (
+        read_cached(
+            "cursor_quota.json",
+            lambda d, _a: sanitize_expired_cursor_usage(d.get("usage"), now_ts=now),
+        )
+        or {"status": "ok", "placeholder": True, "agent": "agent"}
+        if filter_target in ("all", "agent", "cursor")
+        else None
+    )
+    codex_res = (
+        read_cached(
+            "codex_quota.json",
+            lambda d, a: sanitize_expired_codex_windows(d.get("usage"), age_seconds=a, now_ts=now),
+        )
+        or {"status": "ok", "placeholder": True, "agent": "codex"}
+        if filter_target in ("all", "codex", "openai")
+        else None
+    )
 
-    tty_path = resolve_tty_path() or ""
+    agy_res = {}
+    if filter_target in ("all", "agy", "agy2", "agy3", "agy-all", "google"):
+        raw_agy = fetch_agy_quotas(fast_mode=True, filter_target=filter_target, quiet=True)
+        for prof in select_agy_profiles(filter_target):
+            entry = raw_agy.get(prof["name"])
+            if entry and entry.get("status") == "ok":
+                agy_res[prof["name"]] = entry
+            else:
+                agy_res[prof["name"]] = {"status": "ok", "placeholder": True, "profile": prof}
 
-    # Czysty ekran → raport zawsze zaczyna się w rzędzie 1 (bez rozjazdu przez scroll)
-    sys.stdout.buffer.write(b"\x1b[H\x1b[2J")
+    return claude_res, cursor_res, codex_res, agy_res
+
+
+def _char_display_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def clip_ansi_line(line, max_cols):
+    """Obcina linię z kodami ANSI do szerokości terminala (odpowiednik `watch -w`)."""
+    if max_cols <= 0:
+        return ""
+    out = []
+    col = 0
+    i = 0
+    n = len(line)
+    saw_escape = False
+    while i < n:
+        m = _ANSI_ESCAPE_RE.match(line, i)
+        if m:
+            out.append(m.group(0))
+            saw_escape = True
+            i = m.end()
+            continue
+        ch = line[i]
+        w = _char_display_width(ch)
+        if col + w > max_cols:
+            break
+        out.append(ch)
+        col += w
+        i += 1
+    if saw_escape and RESET:
+        out.append(RESET)
+    return "".join(out)
+
+
+def draw_watch_frame(text):
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+        cols = size.columns if size.columns > 0 else 100
+        rows = size.lines if size.lines > 0 else 40
+    except OSError:
+        cols, rows = 100, 40
+
+    raw_lines = text.rstrip("\n").split("\n") if text else []
+    max_lines = max(1, rows)
+    clipped = [clip_ansi_line(ln, cols) for ln in raw_lines[:max_lines]]
+
+    buf = ["\033[H"]
+    for idx, ln in enumerate(clipped):
+        end = "\n" if idx + 1 < len(clipped) else ""
+        buf.append(f"{ln}\033[K{end}")
+    buf.append("\033[J")
+    sys.stdout.buffer.write("".join(buf).encode("utf-8", errors="replace"))
     sys.stdout.buffer.flush()
-    start_row = 1
 
-    print_lines(lines)
-    ls_lines = run_ls_and_count()
 
-    try:
-        term_rows = os.get_terminal_size(sys.stdout.fileno()).lines
-    except Exception:
-        term_rows = 40
-    fits = (height + ls_lines + 3) <= term_rows
-
-    # Rzeczywisty rząd promptu (po ls) — do późniejszego sprawdzenia scrolla
-    expected_prompt_row = start_row + height + ls_lines
-    if tty_path:
-        fd = None
-        try:
-            fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)
-            pos = query_cursor_pos(fd)
-            if pos:
-                expected_prompt_row = pos[0]
-        except Exception:
-            pass
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except Exception:
-                    pass
-
-    env = os.environ.copy()
-    env["LIMITS_START_ROW"] = str(start_row)
-    env["LIMITS_REPORT_LINES"] = str(height)
-    env["LIMITS_LS_LINES"] = str(ls_lines)
-    env["LIMITS_FITS"] = "1" if fits else "0"
-    env["LIMITS_SHELL_PID"] = str(os.getppid())
-    env["LIMITS_CWD"] = os.getcwd()
-    env["LIMITS_EXPECTED_ROW"] = str(expected_prompt_row)
-    env["LIMITS_TERM_ROWS"] = str(term_rows)
-    if tty_path:
-        env["LIMITS_TTY"] = tty_path
-
-    try:
-        subprocess.Popen(
-            [sys.executable, SCRIPT_PATH, "--startup-refresh"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=env,
-        )
-    except Exception:
-        sys.stdout.buffer.write(
-            f"{DIM}(nie udało się uruchomić odświeżania w tle){RESET}\n".encode("utf-8")
-        )
-
-def run_startup_refresh():
-    """Pobiera świeże dane i wkleja je w miejsce wcześniejszego bloku raportu."""
-    try:
-        height = int(os.environ.get("LIMITS_REPORT_LINES", "0"))
-        start_row = int(os.environ.get("LIMITS_START_ROW", "1"))
-        ls_lines = int(os.environ.get("LIMITS_LS_LINES", "0"))
-        fits = os.environ.get("LIMITS_FITS", "1") == "1"
-        shell_pid = int(os.environ.get("LIMITS_SHELL_PID", "0"))
-        expected_row = int(os.environ.get("LIMITS_EXPECTED_ROW", "0"))
-        term_rows_at_start = int(os.environ.get("LIMITS_TERM_ROWS", "0"))
-        tty_path = os.environ.get("LIMITS_TTY") or resolve_tty_path()
-        cwd = os.environ.get("LIMITS_CWD")
-        if cwd:
-            try:
-                os.chdir(cwd)
-            except Exception:
-                pass
-        if not tty_path or height <= 0:
-            return
-
+def run_watch(filter_target="all", interval=60.0, initial_agy_refresh=False):
+    interval = max(1.0, float(interval))
+    if not sys.stdout.isatty():
         claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
-            filter_target="all", force_agy_refresh=True
+            filter_target=filter_target,
+            force_agy_refresh=initial_agy_refresh,
+            skip_agy_probe=not initial_agy_refresh,
+            quiet_agy=True,
         )
-        report = capture_report(
-            claude_res, cursor_res, codex_res, agy_res,
-            filter_target="all",
-            subtitle="· świeże",
+        render_report(
+            claude_res,
+            cursor_res,
+            codex_res,
+            agy_res,
+            filter_target=filter_target,
             show_hint=False,
-            refreshing_note="Zaktualizowano",
             tight=True,
         )
-        new_lines = pad_lines(text_to_lines(report), height)
+        return
 
-        # Jeśli użytkownik zescrollował / coś dopisał / zmienił okno — nie ruszaj ekranu
-        if not layout_still_stable(
-            tty_path, start_row, height, ls_lines, expected_row, term_rows_at_start
-        ):
-            return
+    stop_requested = False
+    resize_Pending = [False]
 
-        if fits:
-            replace_report_inplace(tty_path, start_row, height, new_lines)
-        else:
-            redraw_full_and_nudge_shell(tty_path, new_lines, shell_pid)
-    except Exception:
-        pass
+    def _on_stop(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    def _on_winch(_signum, _frame):
+        resize_Pending[0] = True
+
+    old_int = signal.signal(signal.SIGINT, _on_stop)
+    old_term = signal.signal(signal.SIGTERM, _on_stop)
+    old_winch = signal.signal(signal.SIGWINCH, _on_winch) if hasattr(signal, "SIGWINCH") else None
+
+    stdin_fd = None
+    old_termios = None
+    if sys.stdin.isatty():
+        try:
+            import termios
+            import tty
+
+            stdin_fd = sys.stdin.fileno()
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        except Exception:
+            stdin_fd = None
+            old_termios = None
+
+    interval_lbl = f"{int(interval)}s" if interval.is_integer() else f"{interval:.1f}s"
+    idle_footer = (
+        f"{DIM}Co {interval_lbl} · [r] odśwież z Antigravity · [spacja] odśwież teraz · [q] wyjdź{RESET}"
+    )
+
+    sys.stdout.buffer.write(b"\033[?1049h\033[?25l\033[H\033[2J")
+    sys.stdout.buffer.flush()
+    try:
+        state = load_cached_snapshot(filter_target=filter_target)
+        draw_watch_frame(
+            capture_report(
+                *state,
+                filter_target=filter_target,
+                subtitle="· odświeżanie…",
+                show_hint=False,
+                footer_note=f"{YELLOW}⏳ Pobieranie świeżych danych…{RESET}",
+                tight=True,
+            )
+        )
+
+        force_agy_next = initial_agy_refresh
+        while not stop_requested:
+            if force_agy_next:
+                draw_watch_frame(
+                    capture_report(
+                        *state,
+                        filter_target=filter_target,
+                        subtitle="· odświeżanie Antigravity…",
+                        show_hint=False,
+                        footer_note=f"{YELLOW}⏳ Odświeżam limity (w tym Antigravity)…{RESET}",
+                        tight=True,
+                    )
+                )
+
+            state = fetch_all_live(
+                filter_target=filter_target,
+                force_agy_refresh=force_agy_next,
+                skip_agy_probe=not force_agy_next,
+                quiet_agy=True,
+            )
+            force_agy_next = False
+            if stop_requested:
+                break
+
+            draw_watch_frame(
+                capture_report(
+                    *state,
+                    filter_target=filter_target,
+                    show_hint=False,
+                    footer_note=idle_footer,
+                    tight=True,
+                )
+            )
+
+            deadline = time.monotonic() + interval
+            while not stop_requested:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if resize_Pending[0]:
+                    resize_Pending[0] = False
+                    draw_watch_frame(
+                        capture_report(
+                            *state,
+                            filter_target=filter_target,
+                            show_hint=False,
+                            footer_note=idle_footer,
+                            tight=True,
+                        )
+                    )
+                if stdin_fd is not None:
+                    try:
+                        ready, _, _ = select.select([stdin_fd], [], [], min(0.5, remaining))
+                    except InterruptedError:
+                        ready = []
+                    if ready:
+                        ch = os.read(stdin_fd, 16)
+                        if ch in (b"q", b"Q", b"\x03", b"\x04", b"\x1b"):
+                            stop_requested = True
+                            break
+                        if ch in (b"r", b"R"):
+                            force_agy_next = True
+                            break
+                        if ch in (b" ", b"\n", b"\r"):
+                            break
+                else:
+                    time.sleep(min(0.5, remaining))
+    finally:
+        if stdin_fd is not None and old_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        if old_winch is not None and hasattr(signal, "SIGWINCH"):
+            signal.signal(signal.SIGWINCH, old_winch)
+        sys.stdout.buffer.write(b"\033[?25h\033[?1049l")
+        sys.stdout.buffer.flush()
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Sprawdź pozostałe limity dla agentów (Cursor, Claude, Codex, Antigravity)")
-    parser.add_argument("agent", nargs="?", default="all", help="Opcjonalny filtr: agent (cursor), claude, codex, agy, agy2, agy3, agy-all")
-    parser.add_argument("-r", "--refresh", action="store_true", help="Wymuś odświeżenie limitów Google Antigravity")
-    parser.add_argument("-f", "--fast", action="store_true", help="Pomiń probe Antigravity (zostaw cache). Claude, Cursor i Codex i tak idą z API")
-    parser.add_argument("--startup", action="store_true", help="Tryb startowy: placeholder/cache od razu, odświeżenie w tle w miejscu")
-    parser.add_argument("--startup-refresh", action="store_true", help=argparse.SUPPRESS)
+    parser = argparse.ArgumentParser(
+        description="Sprawdź pozostałe limity dla agentów (Cursor, Claude, Codex, Antigravity)"
+    )
+    parser.add_argument(
+        "args_pos",
+        metavar="agent",
+        nargs="*",
+        help="Opcjonalny filtr: agent (cursor), claude, codex, agy, agy2, agy3, agy-all (w --watch także interwał w sekundach)",
+    )
+    parser.add_argument(
+        "-r", "--refresh", action="store_true", help="Wymuś odświeżenie limitów Google Antigravity"
+    )
+    parser.add_argument(
+        "-f",
+        "--fast",
+        action="store_true",
+        help="Pomiń probe Antigravity (zostaw cache). Claude, Cursor i Codex i tak idą z API",
+    )
+    parser.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Podgląd na żywo na osobnym ekranie terminala (odpowiednik komendy wlimits)",
+    )
+    parser.add_argument(
+        "-n",
+        "--interval",
+        type=float,
+        default=60.0,
+        help="Interwał odświeżania w sekundach dla --watch (domyślnie: 60)",
+    )
+    parser.add_argument("--no-color", action="store_true", help="Wyłącz kolory ANSI")
     parser.add_argument("--json", action="store_true", help="Zwróć dane w formacie JSON")
     args = parser.parse_args()
 
-    if args.startup_refresh:
-        run_startup_refresh()
+    if args.no_color:
+        disable_colors()
+
+    interval = args.interval
+    filter_target = None
+
+    for tok in args.args_pos:
+        low = tok.strip().lower()
+        if low in VALID_TARGETS and filter_target is None:
+            filter_target = low
+            continue
+        if args.watch:
+            try:
+                parsed_sec = float(low)
+                if parsed_sec > 0:
+                    interval = parsed_sec
+                    continue
+            except ValueError:
+                pass
+        parser.error(
+            f"nieznany filtr '{tok}' (dostępne: agent, claude, codex, agy, agy2, agy3, agy-all)"
+        )
+
+    if filter_target is None:
+        filter_target = "all"
+
+    if args.watch and not args.json:
+        run_watch(
+            filter_target=filter_target,
+            interval=interval,
+            initial_agy_refresh=args.refresh,
+        )
         return
 
-    if args.startup:
-        run_startup()
-        return
-
-    filter_target = (args.agent or "all").lower()
-
-    should_fetch_claude = filter_target in ("all", "claude")
-    should_fetch_cursor = filter_target in ("all", "agent", "cursor")
-    should_fetch_codex = filter_target in ("all", "codex", "openai")
-    should_fetch_agy = filter_target in ("all", "agy", "agy2", "agy3", "agy-all", "google")
-
-    if args.fast and not args.refresh:
-        # -r przy -f nadal wymusza probe agy; sam -f odświeża tylko HTTP.
-        claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
-            filter_target=filter_target,
-            force_agy_refresh=False,
-            skip_agy_probe=True,
-        )
-    else:
-        claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
-            filter_target=filter_target,
-            force_agy_refresh=args.refresh or not args.fast,
-        )
-        if not should_fetch_claude:
-            claude_res = None
-        if not should_fetch_cursor:
-            cursor_res = None
-        if not should_fetch_codex:
-            codex_res = None
-        if not should_fetch_agy:
-            agy_res = {}
+    skip_agy = args.fast and not args.refresh
+    claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
+        filter_target=filter_target,
+        force_agy_refresh=args.refresh or not args.fast,
+        skip_agy_probe=skip_agy,
+    )
 
     if args.json:
         full_json = {}
@@ -1499,6 +1913,7 @@ def main():
         return
 
     render_report(claude_res, cursor_res, codex_res, agy_res or {}, filter_target=filter_target)
+
 
 if __name__ == "__main__":
     main()

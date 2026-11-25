@@ -17,12 +17,12 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x install.sh install-linux.sh bin/lib/install-common.sh bin/mac-update bin/mac-cleanup bin/install-cli \
-              bin/mac-backup bin/lib/maintenance.sh claude/statusline.sh \
+              bin/mac-backup bin/wlimits bin/lib/maintenance.sh claude/statusline.sh \
               claude/hooks/skill-statusline.sh
       - name: Syntax
         run: |
           bash -n install.sh install-linux.sh bin/lib/install-common.sh bin/mac-update bin/mac-cleanup bin/install-cli \
-              bin/mac-backup claude/statusline.sh claude/hooks/skill-statusline.sh
+              bin/mac-backup bin/wlimits claude/statusline.sh claude/hooks/skill-statusline.sh
           zsh -n zsh/.zshrc zsh/.zprofile
           plutil -lint launchd/*.plist
           python3 -m py_compile bin/limits bin/mac-settings antigravity/statusline.py
@@ -36,10 +36,10 @@ jobs:
       - name: Install linters
         run: sudo apt-get update && sudo apt-get install -y shellcheck zsh
       - name: shellcheck
-        run: shellcheck -x install.sh install-linux.sh bin/lib/install-common.sh bin/install-cli
+        run: shellcheck -x install.sh install-linux.sh bin/lib/install-common.sh bin/install-cli bin/wlimits
       - name: Syntax
         run: |
-          bash -n install.sh install-linux.sh bin/lib/install-common.sh bin/install-cli
+          bash -n install.sh install-linux.sh bin/lib/install-common.sh bin/install-cli bin/wlimits
           zsh -n zsh/.zshrc zsh/.zprofile
       - name: Linux installer and zsh tests
         run: python3 -m unittest tests/test_linux.py tests/test_install_cli.py tests/test_zshrc.py -v

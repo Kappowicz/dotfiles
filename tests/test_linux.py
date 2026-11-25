@@ -59,7 +59,8 @@ exit 0
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('Setting up Linux', r.stdout)
         for name, target in [('.zshrc', 'zsh/.zshrc'), ('.zprofile', 'zsh/.zprofile'),
-                             ('.config/git/ignore', 'git/ignore'), ('.local/bin/limits', 'bin/limits')]:
+                             ('.config/git/ignore', 'git/ignore'),
+                             ('.local/bin/limits', 'bin/limits'), ('.local/bin/wlimits', 'bin/wlimits')]:
             self.assertEqual(os.readlink(self.home / name), str(self.repo / target))
         self.assertFalse((self.home / '.local/bin/mac-update').exists())
         self.assertFalse((self.home / 'Library').exists())

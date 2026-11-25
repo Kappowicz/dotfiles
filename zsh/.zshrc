@@ -151,9 +151,6 @@ alias agy2="HOME=$HOME/.agy-profile2 agy --dangerously-skip-permissions"
 alias agy3="HOME=$HOME/.agy-profile3 agy --dangerously-skip-permissions"
 
 alias agy1="agy --dangerously-skip-permissions"
-# limity agentów: kolory, bez nagłówka watch, bez wrap.
-# Co minutę: Claude/Cursor/Codex z API, Antigravity z cache (-f; świeży probe: limits -r).
-alias wlimits='watch -c -t -n 60 -w -- limits -f'
 
 if [[ -o interactive ]] && [ -t 1 ] && [ -z "$ANTIGRAVITY_AGENT" ] && [ -z "$CLAUDECODE" ]; then
     ls

@@ -55,10 +55,19 @@ def main():
         try:
             email = data.get("email")
             if email and "quota" in data:
-                import os
                 os.makedirs(CACHE_DIR, exist_ok=True)
-                with open(os.path.join(CACHE_DIR, f"{PROFILE_NAME}.json"), "w") as f_cache:
-                    json.dump(data, f_cache)
+                target = os.path.join(CACHE_DIR, f"{PROFILE_NAME}.json")
+                tmp_path = f"{target}.tmp.{os.getpid()}"
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f_cache:
+                        json.dump(data, f_cache)
+                    os.replace(tmp_path, target)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
         except Exception:
             pass
     except Exception:
