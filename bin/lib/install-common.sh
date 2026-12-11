@@ -140,8 +140,13 @@ install_oh_my_zsh() {
 # ~/.gitconfig is a real file, not a symlink: `git config --global` writes to
 # that path, and a symlink would point those writes straight into the repo.
 # Sets NEEDS_IDENTITY=1 when it creates the file from the template.
+#
+# core.excludesfile is written here as an absolute path, not as ~/... in the
+# shared git/.gitconfig: the agy2/agy3 aliases run with HOME set to a profile
+# directory and GIT_CONFIG_GLOBAL pointing at this file, where ~ would resolve
+# to the profile. At most one backup per run, none when nothing changes.
 setup_gitconfig() {
-    local include="${DOTFILES_DIR}/git/.gitconfig"
+    local include="${DOTFILES_DIR}/git/.gitconfig" excludes="$HOME/.config/git/ignore" backed_up=0
     if [ ! -f "$HOME/.gitconfig" ] || [ -L "$HOME/.gitconfig" ]; then
         if [ -L "$HOME/.gitconfig" ]; then
             echo "   replacing the old ~/.gitconfig symlink with a real file"
@@ -149,13 +154,22 @@ setup_gitconfig() {
         fi
         cp "${DOTFILES_DIR}/git/gitconfig.example" "$HOME/.gitconfig"
         git config --file "$HOME/.gitconfig" --replace-all include.path "$include"
+        git config --file "$HOME/.gitconfig" --replace-all core.excludesfile "$excludes"
         echo "==> Created ~/.gitconfig — EDIT IT, it still says 'Your Name'."
         # shellcheck disable=SC2034  # read by the caller's closing message
         NEEDS_IDENTITY=1
+        return 0
     fi
     if ! git config --file "$HOME/.gitconfig" --get-all include.path | grep -Fxq -- "$include"; then
         cp -p "$HOME/.gitconfig" "$HOME/.gitconfig${BACKUP_SUFFIX}"
+        backed_up=1
         git config --file "$HOME/.gitconfig" --add include.path "$include"
+    fi
+    if [ "$(git config --file "$HOME/.gitconfig" --get core.excludesfile || true)" != "$excludes" ]; then
+        if [ "$backed_up" -eq 0 ]; then
+            cp -p "$HOME/.gitconfig" "$HOME/.gitconfig${BACKUP_SUFFIX}"
+        fi
+        git config --file "$HOME/.gitconfig" --replace-all core.excludesfile "$excludes"
     fi
 }
 

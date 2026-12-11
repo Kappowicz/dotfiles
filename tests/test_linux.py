@@ -78,6 +78,8 @@ exit 0
         self.assertEqual(bashrc.read_text().count('# dotfiles: Homebrew (Linux)'), 1)
         self.assertTrue(bashrc.read_text().startswith('# existing\n'))
         self.assertEqual(len(list(self.home.rglob('*.backup-*'))), 1)  # only the first include edit
+        r = subprocess.run(['git', 'config', '--file', str(gitconfig), '--get-all', 'core.excludesfile'], capture_output=True, text=True)
+        self.assertEqual(r.stdout.splitlines(), [str(self.home / '.config/git/ignore')])
 
     def test_bashrc_snippet_is_valid_bash(self):
         r = self.install('--no-brew', '--no-cli')

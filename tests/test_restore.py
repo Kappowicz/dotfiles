@@ -395,6 +395,26 @@ exit 0
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(gitconfig.read_text().count(shared), 1)
         self.assertEqual(list(self.home.rglob('*.backup-*')), before)
+        self.assertEqual(self.git_excludesfile(gitconfig), [str(self.home / '.config/git/ignore')])
+
+    def git_excludesfile(self, gitconfig):
+        r = subprocess.run(['git', 'config', '--file', str(gitconfig), '--get-all', 'core.excludesfile'], capture_output=True, text=True)
+        return r.stdout.splitlines()
+
+    def test_install_adds_absolute_excludesfile_to_existing_gitconfig_with_one_backup(self):
+        # An existing ~/.gitconfig that already includes the shared file (the
+        # upgrade path) gains an absolute core.excludesfile, so agy profiles
+        # reading it via GIT_CONFIG_GLOBAL with another HOME keep the ignores.
+        gitconfig = self.home / '.gitconfig'
+        shared = str(self.repo / 'git/.gitconfig')
+        gitconfig.write_text(f'[include]\n\tpath = {shared}\n[user]\n name = Existing User\n email = test@example.invalid\n')
+        for _ in range(2):
+            r = self.run_script('install', '--yes', '--no-brew', '--no-cli', '--no-settings')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.git_excludesfile(gitconfig), [str(self.home / '.config/git/ignore')])
+        self.assertEqual(gitconfig.read_text().count(shared), 1)
+        self.assertEqual(len(list(self.home.rglob('.gitconfig.backup-*'))), 1)
+        self.assertNotIn('excludesfile', (self.repo / 'git/.gitconfig').read_text())
 
     def test_install_reports_brew_and_launchagent_failures(self):
         r = self.run_script('install', '--yes', '--no-cli', '--no-settings', BREW_FAIL='1', LAUNCH_FAIL='1')

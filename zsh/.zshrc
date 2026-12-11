@@ -104,6 +104,12 @@ for _sdk in "$HOMEBREW_PREFIX/share/android-commandlinetools" "$HOME/Library/And
 done
 unset _sdk
 
+#rustup (keg-only shims in Homebrew) + cargo-installed binaries
+for _rust_bin in "$HOMEBREW_PREFIX/opt/rustup/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+    if [ -d "$_rust_bin" ]; then path=("$_rust_bin" $path); fi
+done
+unset _rust_bin
+
 #nvm, where node (and npm-installed CLIs such as claude and codex) comes from
 #nvm instead of Homebrew, e.g. on SteamOS. guarded: a no-op without nvm.
 #--no-use skips nvm's own startup lookup, which costs every new shell a few
@@ -148,12 +154,15 @@ if (( $+commands[zoxide] )); then eval "$(zoxide init zsh)"; fi
 
 # Secondary Antigravity profiles have no ~/Library/Keychains of their own;
 # force file-based token storage so macOS never prompts "Keychain Not Found",
-# while keeping the primary profile on the login keychain.
+# while keeping the primary profile on the login keychain. Share heavy
+# package caches and the global Git identity with the primary account while
+# keeping HOME, ~/.gemini and ~/.config isolated per profile.
 _agy_root="${HOME%/.agy-profile[0-9]*}"
-alias agy2="HOME=\"$_agy_root/.agy-profile2\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --dangerously-skip-permissions"
-alias agy3="HOME=\"$_agy_root/.agy-profile3\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --dangerously-skip-permissions"
+_agy_shared="GIT_CONFIG_GLOBAL=\"$_agy_root/.gitconfig\" GRADLE_USER_HOME=\"$_agy_root/.gradle\" RUSTUP_HOME=\"$_agy_root/.rustup\" CARGO_HOME=\"$_agy_root/.cargo\" PUB_CACHE=\"$_agy_root/.pub-cache\" NPM_CONFIG_CACHE=\"$_agy_root/.npm\" HOMEBREW_CACHE=\"$_agy_root/Library/Caches/Homebrew\" PIP_CACHE_DIR=\"$_agy_root/Library/Caches/pip\" PLATFORMIO_CORE_DIR=\"$_agy_root/.platformio\""
+alias agy2="HOME=\"$_agy_root/.agy-profile2\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 $_agy_shared agy --dangerously-skip-permissions"
+alias agy3="HOME=\"$_agy_root/.agy-profile3\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 $_agy_shared agy --dangerously-skip-permissions"
 alias agy1="HOME=\"$_agy_root\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0 agy --dangerously-skip-permissions"
-unset _agy_root
+unset _agy_root _agy_shared
 
 if [[ -o interactive ]] && [ -t 1 ] && [ -z "$ANTIGRAVITY_AGENT" ] && [ -z "$CLAUDECODE" ]; then
     ls

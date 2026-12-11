@@ -126,6 +126,38 @@ class ZshrcTests(unittest.TestCase):
             f'{self.home}/.agy-profile3|1',
         ])
 
+    def test_zshrc_agy_secondary_profiles_share_caches_and_gitconfig_with_real_home(self):
+        shared = {
+            'GIT_CONFIG_GLOBAL': '.gitconfig',
+            'GRADLE_USER_HOME': '.gradle',
+            'RUSTUP_HOME': '.rustup',
+            'CARGO_HOME': '.cargo',
+            'PUB_CACHE': '.pub-cache',
+            'NPM_CONFIG_CACHE': '.npm',
+            'HOMEBREW_CACHE': 'Library/Caches/Homebrew',
+            'PIP_CACHE_DIR': 'Library/Caches/pip',
+            'PLATFORMIO_CORE_DIR': '.platformio',
+        }
+        fields = ''.join(f'|{name}=${{{name}:-unset}}' for name in shared)
+        self.stub('agy', f'printf "%s\\n" "HOME=$HOME|AGY=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE{fields}" >> "$MOCK_LOG"')
+        (self.home / '.agy-profile3/.oh-my-zsh').mkdir(parents=True)
+        (self.home / '.agy-profile3/.oh-my-zsh/oh-my-zsh.sh').write_text('')
+        for name in shared:
+            self.env.pop(name, None)
+        self.run_zshrc('eval "${aliases[agy1]}"; eval "${aliases[agy2]}"; eval "${aliases[agy3]}"', HOME=str(self.home / '.agy-profile3'))
+        lines = [dict(field.split('=', 1) for field in line.split('|')) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(lines), 3)
+        primary, *secondary = lines
+        self.assertEqual(primary['HOME'], str(self.home))
+        self.assertEqual(primary['AGY'], '0')
+        for name in shared:
+            self.assertEqual(primary[name], 'unset', name)
+        for profile, got in zip(('.agy-profile2', '.agy-profile3'), secondary):
+            self.assertEqual(got['HOME'], str(self.home / profile))
+            self.assertEqual(got['AGY'], '1')
+            for name, rel in shared.items():
+                self.assertEqual(got[name], str(self.home / rel), name)
+
 
 if __name__ == '__main__':
     unittest.main()
