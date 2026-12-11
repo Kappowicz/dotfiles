@@ -820,6 +820,10 @@ def probe_single_agy(profile, timeout=5.0):
     for k in list(env.keys()):
         if k.startswith("ANTIGRAVITY_"):
             del env[k]
+    if os.path.abspath(profile["home"]) != os.path.abspath(REAL_HOME):
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+    else:
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
 
     proc = None
     try:

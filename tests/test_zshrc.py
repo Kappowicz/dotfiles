@@ -114,6 +114,18 @@ class ZshrcTests(unittest.TestCase):
         for name in ('cat', 'top', 'df', 'vim', 'vi'):
             self.assertIn(name, aliases)
 
+    def test_zshrc_agy_secondary_profiles_force_file_token_storage_only(self):
+        self.stub('agy', 'printf "%s|%s\\n" "$HOME" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-unset}" >> "$MOCK_LOG"')
+        (self.home / '.agy-profile3/.oh-my-zsh').mkdir(parents=True)
+        (self.home / '.agy-profile3/.oh-my-zsh/oh-my-zsh.sh').write_text('')
+        self.run_zshrc('eval "${aliases[agy1]}"; eval "${aliases[agy2]}"; eval "${aliases[agy3]}"', HOME=str(self.home / '.agy-profile3'), AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1')
+        lines = self.log.read_text().splitlines()
+        self.assertEqual(lines, [
+            f'{self.home}|0',
+            f'{self.home}/.agy-profile2|1',
+            f'{self.home}/.agy-profile3|1',
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

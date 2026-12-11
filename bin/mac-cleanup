@@ -21,6 +21,7 @@ while [ -L "$SCRIPT_PATH" ]; do
   LINK=$(readlink "$SCRIPT_PATH")
   case "$LINK" in /*) SCRIPT_PATH="$LINK" ;; *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK" ;; esac
 done
+# shellcheck disable=SC2034
 JOB=cleanup
 # shellcheck source=bin/lib/maintenance.sh
 source "$(dirname "$SCRIPT_PATH")/lib/maintenance.sh" || {
@@ -73,65 +74,114 @@ to_trash() { # safer than rm for things out of ~/Downloads
 # --- 1. Homebrew ------------------------------------------------------------
 b "Homebrew"
 if [ "$DRY" -eq 1 ]; then
-  brew cleanup -s --prune=all --dry-run || FAILED=1
+  brew cleanup -s --prune=all --dry-run </dev/null || FAILED=1
 else
-  if brew cleanup -s --prune=all; then ok "cache cleared"; else FAILED=1; fi
+  if brew cleanup -s --prune=all </dev/null; then ok "cache cleared"; else FAILED=1; fi
+fi
+if [ -e "$HOME/Library/Caches/Homebrew/Backup" ]; then
+  drop "$HOME/Library/Caches/Homebrew/Backup" && ok "link backups cleared"
 fi
 
 # --- 2. Gradle --------------------------------------------------------------
-# Remove module versions none of whose files were read in STALE_DAYS, as whole
-# files-2.1/<group>/<module>/<version> directories — the unit Gradle's own
-# cleanup removes, so no half-deleted versions are left behind. Daemon logs by
-# age. Transforms are left to Gradle.
+# Leave modules-2 and transforms to Gradle's own journal-based GC (APFS updates
+# atime lazily and incremental builds read transforms rather than raw jars).
+# Instead, prune superseded Gradle engine caches and wrapper distributions idle
+# for STALE_DAYS, keeping the newest version and any version pinned in projects.
 b "Gradle"
-GRADLE_FILES="$HOME/.gradle/caches/modules-2/files-2.1"
 n=0
 while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
-  python3 - "$GRADLE_FILES" "$STALE_DAYS" <<'PY'
+  python3 - "$HOME/.gradle" "$PROJECTS_DIR" "$STALE_DAYS" <<'PY'
 import os
+import pathlib
+import re
 import sys
 import time
 
-root, days = sys.argv[1], int(sys.argv[2])
-cutoff = time.time() - days * 86400
+gradle_home = pathlib.Path(sys.argv[1])
+projects_dir = pathlib.Path(sys.argv[2])
+cutoff = time.time() - int(sys.argv[3]) * 86400
+ver_re = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?$")
+dist_re = re.compile(r"^gradle-(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?)-(?:all|bin)$")
 
 
-def subdirs(path):
-    return [e.path for e in os.scandir(path) if e.is_dir(follow_symlinks=False)]
+def parse_ver(v):
+    nums = [int(x) for x in re.findall(r"\d+", v.split("-", 1)[0])]
+    return (nums, "-" not in v, v)
 
 
-def last_read(path):
-    newest = 0.0
-    for dirpath, _, files in os.walk(path):
-        for f in files:
+def last_touched(path):
+    try:
+        gc = path / "gc.properties"
+        if gc.exists():
+            return gc.stat().st_mtime
+        newest = path.stat().st_mtime
+        for entry in os.scandir(path):
+            st = entry.stat(follow_symlinks=False)
+            newest = max(newest, st.st_mtime)
+        return newest
+    except OSError:
+        return time.time()
+
+
+pinned = set()
+if projects_dir.is_dir():
+    for root, dirs, files in os.walk(projects_dir):
+        rel_depth = len(pathlib.Path(root).relative_to(projects_dir).parts)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and rel_depth < 5]
+        if "gradle-wrapper.properties" in files:
             try:
-                newest = max(newest, os.lstat(os.path.join(dirpath, f)).st_atime)
+                text = (pathlib.Path(root) / "gradle-wrapper.properties").read_text(errors="ignore")
+                for m in re.finditer(r"gradle-(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?)-(?:all|bin)\.zip", text):
+                    pinned.add(m.group(1))
             except OSError:
-                return time.time()  # unreadable: treat as in use
-    return newest
+                pass
 
+caches_dir = gradle_home / "caches"
+cache_vers = {}
+if caches_dir.is_dir():
+    for p in caches_dir.iterdir():
+        if p.is_dir() and not p.is_symlink() and ver_re.match(p.name):
+            cache_vers[p.name] = p
 
-if os.path.isdir(root):
-    for group in subdirs(root):
-        for module in subdirs(group):
-            for version in subdirs(module):
-                if last_read(version) < cutoff:
-                    sys.stdout.buffer.write(os.fsencode(version) + b"\0")
+dists_dir = gradle_home / "wrapper/dists"
+dist_vers = {}
+if dists_dir.is_dir():
+    for p in dists_dir.iterdir():
+        m = dist_re.match(p.name) if p.is_dir() and not p.is_symlink() else None
+        if m:
+            dist_vers.setdefault(m.group(1), []).append(p)
+
+all_vers = sorted(set(cache_vers) | set(dist_vers), key=parse_ver, reverse=True)
+keep_vers = set(pinned)
+if all_vers:
+    keep_vers.add(all_vers[0])
+
+for ver in all_vers:
+    if ver in keep_vers:
+        continue
+    cdir = cache_vers.get(ver)
+    touch_times = []
+    if cdir is not None:
+        touch_times.append(last_touched(cdir))
+    for ddir in dist_vers.get(ver, []):
+        touch_times.append(last_touched(ddir))
+    if touch_times and max(touch_times) < cutoff:
+        if cdir is not None:
+            sys.stdout.buffer.write(os.fsencode(cdir) + b"\0")
+        for ddir in dist_vers.get(ver, []):
+            sys.stdout.buffer.write(os.fsencode(ddir) + b"\0")
 PY
 )
-# Modules (and groups) whose last version just went.
-if [ "$DRY" -eq 0 ] && [ -d "$GRADLE_FILES" ]; then
-  find "$GRADLE_FILES" -mindepth 1 -maxdepth 2 -type d -empty -delete 2>/dev/null
-fi
 while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
   find "$HOME/.gradle/daemon" -type f -name '*.log' -mtime +$STALE_DAYS -print0 2>/dev/null
 )
-if [ "$n" -gt 0 ]; then ok "unused module versions and logs (>$STALE_DAYS days): $n"; else sk "nothing older than $STALE_DAYS days"; fi
+if [ "$n" -gt 0 ]; then ok "superseded Gradle versions and daemon logs (>$STALE_DAYS days): $n"; else sk "nothing older than $STALE_DAYS days"; fi
 
 # --- 3. Flutter: stale build configurations ---------------------------------
 # .dart_tool/flutter_build keeps one directory per build configuration and
-# never removes any; they pile up at ~100 MB each. The most recent few cover
-# real day-to-day use, the rest rebuild themselves when needed.
+# never removes any; they pile up at ~100 MB each. Sort by the newest file
+# inside each directory, since rebuilds update artifacts in place without
+# bumping the parent hash directory's mtime.
 b "Flutter build configurations"
 n=0
 while IFS= read -r -d '' pubspec; do
@@ -142,14 +192,28 @@ while IFS= read -r -d '' pubspec; do
 import os
 import pathlib
 import sys
+
+
+def newest_mtime_ns(path):
+    newest = path.stat().st_mtime_ns
+    for root, dirs, files in os.walk(path):
+        root_path = pathlib.Path(root)
+        for name in (*dirs, *files):
+            try:
+                newest = max(newest, (root_path / name).lstat().st_mtime_ns)
+            except OSError:
+                pass
+    return newest
+
+
 root = pathlib.Path(sys.argv[1])
 entries = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
-entries.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+entries.sort(key=lambda p: (newest_mtime_ns(p), p.name), reverse=True)
 for p in entries[int(sys.argv[2]):]:
     sys.stdout.buffer.write(os.fsencode(p) + b'\0')
 PY
   )
-done < <(find "$PROJECTS_DIR" -maxdepth 2 -name pubspec.yaml -print0 2>/dev/null)
+done < <(find "$PROJECTS_DIR" -maxdepth 4 -not -path '*/.*' -name pubspec.yaml -print0 2>/dev/null)
 if [ "$n" -gt 0 ]; then ok "directories selected: $n"; else sk "nothing to remove"; fi
 
 # --- 4. DevTools dumps in Downloads -----------------------------------------
@@ -158,7 +222,10 @@ n=0
 while IFS= read -r -d '' p; do to_trash "$p" && n=$((n + 1)); done < <(
   find "$HOME/Downloads" -maxdepth 1 -name 'dart_devtools_*' -mtime +7 -print0 2>/dev/null
 )
-if [ "$n" -gt 0 ]; then ok "selected for Trash: $n"; else sk "none older than 7 days"; fi
+while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+  find "$HOME/.Trash" -maxdepth 1 -name 'dart_devtools_*' -mtime +$STALE_DAYS -print0 2>/dev/null
+)
+if [ "$n" -gt 0 ]; then ok "selected for Trash / expired: $n"; else sk "none older than 7 days"; fi
 
 # --- 5. Emulator snapshots --------------------------------------------------
 # Costs one cold boot (~a minute) next time the emulator starts. That is all.
@@ -169,9 +236,9 @@ while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
 )
 if [ "$n" -gt 0 ]; then ok "snapshots (>$STALE_DAYS days): $n"; else sk "none older than $STALE_DAYS days"; fi
 
-# --- 6. Updater and pip caches ----------------------------------------------
-b "Updater caches"
-if pgrep -f Antigravity >/dev/null 2>&1; then
+# --- 6. Updater, pip and npx caches ----------------------------------------
+b "Updater and package caches"
+if pgrep -x Antigravity >/dev/null 2>&1 || pgrep -f '/Antigravity\.app/' >/dev/null 2>&1; then
   sk "Antigravity is running — leaving its cache alone"
 else
   n=0
@@ -181,51 +248,205 @@ else
   done
   if [ "$n" -gt 0 ]; then ok "Antigravity installer leftovers: $n"; else sk "no Antigravity leftovers"; fi
 fi
+PIP_CACHE="$HOME/Library/Caches/pip"
 if command -v pip3 >/dev/null 2>&1; then
-  if [ "$DRY" -eq 1 ]; then
-    printf '    pip3 cache purge  (%s)\n' "$(pip3 cache dir 2>/dev/null || echo 'cache dir unknown')"
-  elif pip3 cache purge; then
-    ok "pip cache"
-  else
-    FAILED=1
+  PIP_DIR=$(pip3 cache dir 2>/dev/null || true)
+  [ -n "$PIP_DIR" ] && PIP_CACHE="$PIP_DIR"
+fi
+if [ -d "$PIP_CACHE" ]; then
+  n=0
+  while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+    find "$PIP_CACHE" -type f -mtime +$STALE_DAYS -print0 2>/dev/null
+  )
+  if [ "$DRY" -eq 0 ]; then
+    find "$PIP_CACHE" -mindepth 1 -type d -empty -delete 2>/dev/null || true
   fi
+  if [ "$n" -gt 0 ]; then ok "pip cache files (>$STALE_DAYS days): $n"; else sk "no stale pip cache files"; fi
+fi
+if [ -d "$HOME/.npm" ]; then
+  n=0
+  while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+    python3 - "$HOME/.npm/_npx" "$STALE_DAYS" <<'PY'
+import os
+import pathlib
+import sys
+import time
+
+npx_dir = pathlib.Path(sys.argv[1])
+cutoff = time.time() - int(sys.argv[2]) * 86400
+if npx_dir.is_dir():
+    for entry in npx_dir.iterdir():
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        try:
+            newest = entry.stat().st_mtime
+            for marker in ("package.json", "package-lock.json"):
+                mp = entry / marker
+                if mp.exists():
+                    newest = max(newest, mp.lstat().st_mtime)
+        except OSError:
+            newest = time.time()
+        if newest < cutoff:
+            sys.stdout.buffer.write(os.fsencode(entry) + b"\0")
+PY
+  )
+  while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+    find "$HOME/.npm/_logs" -type f -name '*.log' -mtime +$STALE_DAYS -print0 2>/dev/null
+  )
+  if [ "$n" -gt 0 ]; then ok "npx environments and npm logs (>$STALE_DAYS days): $n"; else sk "no stale npx environments"; fi
+fi
+if [ -d "$HOME/Library/Caches/go-build" ]; then
+  n=0
+  while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+    find "$HOME/Library/Caches/go-build" -type f -mtime +$STALE_DAYS -print0 2>/dev/null
+  )
+  if [ "$n" -gt 0 ]; then ok "go-build cache files (>$STALE_DAYS days): $n"; fi
+fi
+if [ -d "$HOME/.dartServer/.analysis-driver" ]; then
+  n=0
+  while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
+    find "$HOME/.dartServer/.analysis-driver" -maxdepth 1 -type f -name '*-temp-*' -mtime +7 -print0 2>/dev/null
+  )
+  if [ "$n" -gt 0 ]; then ok "stale Dart analyzer temp files: $n"; fi
 fi
 
 # --- 7. Old agent CLI versions ----------------------------------------------
-# Keep the currently linked release (plus the newest mtime entry as a safety
-# fallback) for Claude Code, Cursor Agent and Codex app-server-daemon.
+# Keep the linked release, the newest release, and any previous release touched
+# within 48 hours (so an already-running session started just before an upgrade
+# keeps its files) for Claude Code, Cursor Agent (legacy and ~/.grok) and Codex
+# app-server-daemon, plus remove old agy.*.old binaries. If an agent's symlinks
+# now point elsewhere (e.g. Cursor Agent migrated to ~/.grok), prune all legacy
+# versions older than 48 hours.
 b "Agent CLI versions"
 n=0
 while IFS= read -r -d '' p; do drop "$p" && n=$((n + 1)); done < <(
   python3 - "$HOME" <<'PY'
 import os
 import pathlib
+import re
 import sys
+import time
 
 home = pathlib.Path(sys.argv[1])
+recent_cutoff_ns = int((time.time() - 2 * 86400) * 1_000_000_000)
+
+
+def emit(path):
+    sys.stdout.buffer.write(os.fsencode(path) + b"\0")
+
+
 targets = [
-    (home / ".local/share/claude/versions", home / ".local/bin/claude", False),
-    (home / ".local/share/cursor-agent/versions", home / ".local/bin/agent", True),
-    (home / ".codex/packages/app-server-daemon/releases", home / ".codex/packages/app-server-daemon/current", False),
+    (home / ".local/share/claude/versions", [home / ".local/bin/claude"], False),
+    (home / ".local/share/cursor-agent/versions", [home / ".local/bin/agent", home / ".local/bin/cursor-agent"], True),
+    (home / ".codex/packages/app-server-daemon/releases", [home / ".codex/packages/app-server-daemon/current"], False),
 ]
-for versions_dir, link_path, use_parent in targets:
+for versions_dir, link_paths, use_parent in targets:
     if not versions_dir.is_dir():
         continue
+    try:
+        versions_real = versions_dir.resolve()
+    except OSError:
+        continue
     keep = set()
-    if link_path.is_symlink():
-        try:
-            resolved = link_path.resolve()
-            keep.add((resolved.parent if use_parent else resolved).name)
-        except OSError:
-            pass
+    any_link_exists = False
+    for lp in link_paths:
+        if lp.is_symlink() or lp.exists():
+            any_link_exists = True
+        if lp.is_symlink():
+            try:
+                resolved = lp.resolve()
+                candidate = resolved.parent if use_parent else resolved
+                if candidate.parent == versions_real:
+                    keep.add(candidate.name)
+            except OSError:
+                pass
     entries = [p for p in versions_dir.iterdir() if not p.is_symlink()]
     entries.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-    # Always keep the newest entry and any symlinked active version.
-    for p in entries[:1]:
-        keep.add(p.name)
+    # Only pin the newest entry when this versions_dir is still the active home
+    # (or no binary link exists yet); if links migrated elsewhere, let stale
+    # legacy directories age out completely.
+    if keep or not any_link_exists:
+        if entries:
+            keep.add(entries[0].name)
+        if len(entries) > 1 and entries[1].stat().st_mtime_ns >= recent_cutoff_ns:
+            keep.add(entries[1].name)
+    else:
+        for p in entries:
+            if p.stat().st_mtime_ns >= recent_cutoff_ns:
+                keep.add(p.name)
     for p in entries:
         if p.name not in keep:
-            sys.stdout.buffer.write(os.fsencode(p) + b"\0")
+            emit(p)
+
+# Cursor Agent / Grok unified host (~/.grok/downloads + ~/.grok/runtime)
+grok_dir = home / ".grok"
+grok_downloads = grok_dir / "downloads"
+grok_runtime = grok_dir / "runtime"
+grok_link = grok_dir / "bin/agent-host"
+kept_binaries = []
+if grok_downloads.is_dir():
+    try:
+        downloads_real = grok_downloads.resolve()
+    except OSError:
+        downloads_real = grok_downloads
+    keep_dl = set()
+    if grok_link.is_symlink():
+        try:
+            resolved = grok_link.resolve()
+            if resolved.parent == downloads_real:
+                keep_dl.add(resolved.name)
+        except OSError:
+            pass
+    dl_entries = [p for p in grok_downloads.iterdir() if p.is_file() and not p.is_symlink() and p.name.startswith("agent-host-")]
+    dl_entries.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    if dl_entries:
+        keep_dl.add(dl_entries[0].name)
+    if len(dl_entries) > 1 and dl_entries[1].stat().st_mtime_ns >= recent_cutoff_ns:
+        keep_dl.add(dl_entries[1].name)
+    for p in dl_entries:
+        if p.name in keep_dl:
+            kept_binaries.append(p)
+        else:
+            emit(p)
+
+if grok_runtime.is_dir():
+    hex64_re = re.compile(r"^[0-9a-f]{64}$")
+    rt_dirs = [p for p in grok_runtime.iterdir() if p.is_dir() and not p.is_symlink() and hex64_re.match(p.name)]
+    rt_dirs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    keep_rt = set()
+    if rt_dirs:
+        keep_rt.add(rt_dirs[0].name)
+    for p in rt_dirs:
+        if p.stat().st_mtime_ns >= recent_cutoff_ns:
+            keep_rt.add(p.name)
+    if rt_dirs and kept_binaries:
+        candidate_bytes = {p.name.encode("ascii"): p.name for p in rt_dirs}
+        for bp in kept_binaries:
+            try:
+                blob = bp.read_bytes()
+            except OSError:
+                continue
+            for needle, name in candidate_bytes.items():
+                if needle in blob:
+                    keep_rt.add(name)
+    removed_hashes = set()
+    for p in rt_dirs:
+        if p.name not in keep_rt:
+            emit(p)
+            removed_hashes.add(p.name)
+    if removed_hashes:
+        for p in grok_runtime.iterdir():
+            if p.is_file() and not p.is_symlink():
+                for h in removed_hashes:
+                    if p.name == f".lock-{h}" or p.name.startswith(f".host-{h}@"):
+                        emit(p)
+                        break
+
+bin_dir = home / ".local/bin"
+if bin_dir.is_dir():
+    for p in bin_dir.iterdir():
+        if p.name.startswith("agy.") and p.name.endswith(".old") and p.is_file() and not p.is_symlink():
+            emit(p)
 PY
 )
 if [ "$n" -gt 0 ]; then ok "superseded versions: $n"; else sk "only active versions present"; fi
@@ -237,13 +458,14 @@ if [ "$DRY" -eq 1 ]; then
   printf '%sDry run — nothing removed.%s\n' "$C_B" "$C_0"
 else
   if [ "$FAILED" -eq 0 ]; then
-    touch "$STAMP"
+    stamp_success
   else
     echo "Cleanup incomplete; no success stamp written. Will retry tomorrow." >&2
   fi
   awk -v a="$BEFORE" -v b="$AFTER" -v on="$C_B" -v off="$C_0" 'BEGIN {
+    diff = (b > a) ? (b - a) : 0
     printf "%sReclaimed: %.1f GB%s (free: %.1f GB)\n",
-           on, (b - a) / 1048576, off, b / 1048576
+           on, diff / 1048576, off, b / 1048576
   }'
 fi
 exit "$FAILED"
@@ -253,3 +475,4 @@ exit "$FAILED"
 #   rm -rf ~/.gradle/caches/*/transforms          # GBs, slow next Android build
 #   rm -f  ~/.android/avd/*.avd/userdata-*.qcow2  # GBs, wipes emulator state
 #   (cd <project> && flutter clean)               # GBs, forces a full rebuild
+#   dart pub cache clean                          # ~1 GB, re-fetches pub deps

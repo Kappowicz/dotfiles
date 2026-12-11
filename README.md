@@ -172,7 +172,7 @@ BATTERY_MIN=80 mac-update      # raise the bar for one run
 mac-update --dry-run     # show what would be upgraded
 mac-cleanup --dry-run    # show what would be deleted
 mac-cleanup --force      # ignore the gates and run now
-mac-update --force       # same; in a terminal it also offers pinned casks
+mac-update --force       # same; in a terminal it also offers pinned/sudo casks
                          # and `sudo mas upgrade` — one question, one password
 ```
 
@@ -181,7 +181,8 @@ Only one of the two jobs runs at a time (lock in `~/.local/state/`), so a forced
 run never overlaps the scheduled one. Each logged run starts with a dated
 `=== ... ===` line.
 Failed jobs preserve error output and do not record a successful run, so they
-can retry at the next daily slot. Gradle transforms are left to Gradle's cleanup.
+can retry at the next daily slot. Active Gradle module/transform caches are left
+to Gradle's own cleanup; superseded Gradle versions are pruned after 30 days.
 Ollama is declared as a Homebrew service and starts after bootstrap.
 
 ## Day-to-day

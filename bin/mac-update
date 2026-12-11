@@ -22,6 +22,7 @@ while [ -L "$SCRIPT_PATH" ]; do
   LINK=$(readlink "$SCRIPT_PATH")
   case "$LINK" in /*) SCRIPT_PATH="$LINK" ;; *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK" ;; esac
 done
+# shellcheck disable=SC2034
 JOB=update
 # shellcheck source=bin/lib/maintenance.sh
 source "$(dirname "$SCRIPT_PATH")/lib/maintenance.sh" || {
@@ -30,13 +31,12 @@ source "$(dirname "$SCRIPT_PATH")/lib/maintenance.sh" || {
 }
 
 # --- settings ---------------------------------------------------------------
-# Casks to hold back, space separated. Useful when a toolchain version is
-# pinned by a project's CI and a silent bump would make local builds diverge
-# from what CI checks, or when a cask's installer/uninstaller requires an
-# interactive sudo prompt and manages its own updates.
-# Upgrade those deliberately: brew upgrade --cask <name>, or mac-update --force
-# in a terminal, which offers them all in one question.
-SKIP_CASKS="${SKIP_CASKS:-steam tailscale-app microsoft-teams}"
+# Casks to hold back quietly, space separated. Useful when a toolchain version
+# is pinned by a project's CI, or when an app updates itself in place and its
+# Homebrew cask needs an interactive sudo prompt. Other casks whose metadata
+# declares a .pkg installer or root uninstall step are also held back from
+# unattended runs automatically and offered alongside these under --force.
+SKIP_CASKS="${SKIP_CASKS:-steam tailscale-app microsoft-teams google-drive}"
 
 parse_args "$@"
 log_header
@@ -62,34 +62,101 @@ if [ "$FORCE" -eq 1 ] && [ "$INTERACTIVE" -eq 1 ] && [ "$DRY" -eq 0 ]; then OFFE
 # --greedy-auto-updates matches what naming a cask explicitly used to upgrade.
 b "Applications (brew --cask)"
 FAILED=0
+CASK_FAILED=0
 if [ "$DRY" -eq 0 ]; then
-  brew update --quiet </dev/null || FAILED=1
+  if ! brew update --quiet </dev/null; then
+    err "brew update failed (continuing with cached metadata)"
+    FAILED=1
+  fi
 fi
 export HOMEBREW_NO_AUTO_UPDATE=1
+CASKROOM=$(brew --caskroom 2>/dev/null || true)
 if ! OUTDATED=$(brew outdated --cask --greedy-auto-updates --quiet </dev/null); then
   err "could not list outdated applications"
   exit 1
 fi
-if [ -z "$OUTDATED" ]; then sk "all up to date"; fi
-PINNED=""
+
+still_outdated() { # still_outdated <cask> — 0 if still behind (or check failed)
+  local out
+  out=$(brew outdated --cask --greedy-auto-updates --quiet "$1" </dev/null) || return 0
+  case " $(printf '%s' "$out" | tr '\n' ' ') " in
+    *" $1 "*|*" ${1##*/} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+OUTDATED_LIST=()
 while IFS= read -r c; do
-  [ -n "$c" ] || continue
+  [ -n "$c" ] && OUTDATED_LIST+=("$c")
+done <<< "$OUTDATED"
+
+# Any cask with a .pkg installer or root-level uninstall directive will fail
+# unattended and would prompt separately on /dev/tty in a terminal; route those
+# into the single-password sudo batch instead.
+AUTO_SUDO=" "
+if [ "${#OUTDATED_LIST[@]}" -gt 0 ]; then
+  AUTO_SUDO=" $(
+    brew info --json=v2 --cask "${OUTDATED_LIST[@]}" </dev/null 2>/dev/null |
+      python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+root_uninstall = {"pkgutil", "kext", "delete", "script", "early_script"}
+out = []
+for c in data.get("casks", []):
+    needs = False
+    for a in c.get("artifacts", []):
+        if isinstance(a, dict):
+            if "pkg" in a:
+                needs = True
+            if any(k in root_uninstall for u in a.get("uninstall", []) if isinstance(u, dict) for k in u):
+                needs = True
+    if needs:
+        for k in ("token", "full_token"):
+            if c.get(k):
+                out.append(c[k])
+print(" ".join(out))
+' 2>/dev/null
+  ) "
+fi
+
+if [ "${#OUTDATED_LIST[@]}" -eq 0 ]; then sk "all up to date"; fi
+SUDO_CASKS=()
+UNPINNED_SUDO_PENDING=0
+for c in ${OUTDATED_LIST[@]+"${OUTDATED_LIST[@]}"}; do
   case " $SKIP_CASKS " in
     *" $c "*|*" ${c##*/} "*)
       sk "$c (pinned, update available)"
-      PINNED="$PINNED $c"
+      SUDO_CASKS+=("$c")
+      continue ;;
+  esac
+  case "$AUTO_SUDO" in
+    *" $c "*|*" ${c##*/} "*)
+      sk "$c (needs sudo, update available)"
+      SUDO_CASKS+=("$c")
+      UNPINNED_SUDO_PENDING=$((UNPINNED_SUDO_PENDING + 1))
       continue ;;
   esac
   if [ "$DRY" -eq 1 ]; then
     printf '    brew upgrade --cask %s\n' "$c"
-  elif brew upgrade --cask "$c" </dev/null; then
-    # Keep diagnostics in the launchd log and continue after individual failures.
+  elif HOMEBREW_NO_SUDO=1 brew upgrade --cask "$c" </dev/null || ! still_outdated "$c"; then
+    # brew exits non-zero if its parallel prefetch hiccupped even when the
+    # install retry succeeded; still_outdated avoids false-negative failures.
     ok "$c"
   else
     err "$c (failed)"
+    if [ -n "$CASKROOM" ] && compgen -G "$CASKROOM/${c##*/}/*/*.app" >/dev/null 2>&1; then
+      err "hint: stale backup in $CASKROOM/${c##*/} — fix with: brew reinstall --cask --force $c"
+    fi
     FAILED=1
+    CASK_FAILED=1
   fi
-done <<< "$OUTDATED"
+done
+if [ "$CASK_FAILED" -eq 1 ] && [ "$DRY" -eq 0 ] && [ "$INTERACTIVE" -eq 0 ]; then
+  osascript -e 'display notification "Check ~/Library/Logs/dotfiles/update.log" with title "Application update failed"' >/dev/null 2>&1 || true
+fi
 
 # --- App Store: list --------------------------------------------------------
 # mas upgrade needs root, so it cannot run unattended. List what is pending.
@@ -108,29 +175,31 @@ fi
 # From a terminal with --force, offer everything that needs root at once.
 # Every brew process starts with `sudo --reset-timestamp` (Homebrew does this
 # on purpose, see Library/Homebrew/utils/sudo.sh), so a password typed before
-# brew, or for a previous brew call, is thrown away. Hence all pinned casks go
+# brew, or for a previous brew call, is thrown away. Hence all sudo casks go
 # through ONE brew call: the password asked there is cached for the rest of
 # that call, and still valid for `sudo mas upgrade` right after. A background
 # loop refreshes the cached ticket so a long install does not outlive it.
 SUDO_DONE=0
-if [ "$OFFER_SUDO" -eq 1 ] && { [ -n "$PINNED" ] || [ "$MAS_PENDING" -gt 0 ]; }; then
+if [ "$OFFER_SUDO" -eq 1 ] && { [ "${#SUDO_CASKS[@]}" -gt 0 ] || [ "$MAS_PENDING" -gt 0 ]; }; then
   b "Needs sudo"
-  [ -n "$PINNED" ] && printf '    pinned casks:%s\n' "$PINNED"
+  [ "${#SUDO_CASKS[@]}" -gt 0 ] && printf '    casks: %s\n' "${SUDO_CASKS[*]}"
   [ "$MAS_PENDING" -gt 0 ] && printf '    App Store updates: %s\n' "$MAS_PENDING"
   if ask "Upgrade these now (one sudo password)?"; then
     SUDO_DONE=1
-    ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+    ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) </dev/null >/dev/null 2>&1 &
     SUDO_KEEPALIVE=$!
     disown "$SUDO_KEEPALIVE" 2>/dev/null   # no "Terminated" line when it stops
-    trap 'kill "$SUDO_KEEPALIVE" 2>/dev/null; rm -f "$LOCK"' EXIT
-    if [ -n "$PINNED" ]; then
-      # shellcheck disable=SC2086  # PINNED is a space-separated list of names
-      brew upgrade --cask $PINNED || FAILED=1
+    if [ "${#SUDO_CASKS[@]}" -gt 0 ]; then
+      brew upgrade --cask "${SUDO_CASKS[@]}" || FAILED=1
       # brew carries on past a failed cask; ask it which ones are still behind.
-      STILL=$(brew outdated --cask --greedy-auto-updates --quiet </dev/null) || STILL="$PINNED"
-      for c in $PINNED; do
-        case " $(printf '%s' "$STILL" | tr '\n' ' ') " in
-          *" $c "*) err "$c (failed)"; FAILED=1 ;;
+      if STILL=$(brew outdated --cask --greedy-auto-updates --quiet "${SUDO_CASKS[@]}" </dev/null); then
+        STILL_WORDS=" $(printf '%s' "$STILL" | tr '\n' ' ') "
+      else
+        STILL_WORDS=" ${SUDO_CASKS[*]} "
+      fi
+      for c in "${SUDO_CASKS[@]}"; do
+        case "$STILL_WORDS" in
+          *" $c "*|*" ${c##*/} "*) err "$c (failed)"; FAILED=1 ;;
           *) ok "$c" ;;
         esac
       done
@@ -138,8 +207,16 @@ if [ "$OFFER_SUDO" -eq 1 ] && { [ -n "$PINNED" ] || [ "$MAS_PENDING" -gt 0 ]; };
     if [ "$MAS_PENDING" -gt 0 ]; then
       if sudo mas upgrade; then ok "App Store apps"; else err "mas upgrade (failed)"; FAILED=1; fi
     fi
+    kill "$SUDO_KEEPALIVE" 2>/dev/null || true
+    SUDO_KEEPALIVE=""
   else
     sk "skipped"
+  fi
+fi
+if [ "$UNPINNED_SUDO_PENDING" -gt 0 ] && [ "$SUDO_DONE" -eq 0 ]; then
+  echo "  Casks needing sudo: run mac-update --force"
+  if [ "$DRY" -eq 0 ] && [ "$INTERACTIVE" -eq 0 ]; then
+    osascript -e 'display notification "Run: mac-update --force" with title "Application updates need sudo"' >/dev/null 2>&1 || true
   fi
 fi
 if [ "$MAS_PENDING" -gt 0 ] && [ "$SUDO_DONE" -eq 0 ]; then
@@ -151,14 +228,20 @@ fi
 
 # --- everything else via topgrade -------------------------------------------
 b "topgrade"
-ARGS=(--no-self-update --no-ask-retry --disable system firmware restarts git_repos brew_cask mas)
+DISABLE_STEPS=(self_update system firmware restarts git_repos brew_cask mas)
+# Avoid running self-updaters a second time for packages managed here via Homebrew.
+[ -n "$CASKROOM" ] && [ -d "$CASKROOM/flutter" ] && DISABLE_STEPS+=(flutter)
+[ -n "$CASKROOM" ] && [ -d "$CASKROOM/gcloud-cli" ] && DISABLE_STEPS+=(gcloud)
+CELLAR=$(brew --cellar 2>/dev/null || true)
+[ -n "$CELLAR" ] && [ -d "$CELLAR/platformio" ] && DISABLE_STEPS+=(platformio_core)
+ARGS=(--no-ask-retry --disable "${DISABLE_STEPS[@]}")
 if [ "$DRY" -eq 1 ]; then
-  topgrade --dry-run "${ARGS[@]}"
+  TOPGRADE_SKIP_BRKC_NOTIFY=true topgrade --dry-run "${ARGS[@]}"
   exit 0
 fi
-if ! topgrade --yes "${ARGS[@]}" </dev/null; then FAILED=1; fi
+if ! TOPGRADE_SKIP_BRKC_NOTIFY=true topgrade --yes "${ARGS[@]}" </dev/null; then FAILED=1; fi
 if [ "$FAILED" -eq 0 ]; then
-  touch "$STAMP"
+  stamp_success
 else
   echo "Update incomplete; no success stamp written. Will retry tomorrow." >&2
   exit 1

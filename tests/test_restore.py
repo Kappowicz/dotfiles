@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import tarfile
+import time
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -35,16 +36,27 @@ class RestoreTests(unittest.TestCase):
         self.log = self.root / 'commands.log'
         self.env = dict(os.environ, HOME=str(self.home), PATH=f'{self.mock}:/usr/bin:/bin:/usr/sbin:/sbin', MOCK_LOG=str(self.log), LIMITS_HOME=str(self.home))
         self.stub('pgrep', 'exit 1')
+        self.stub('osascript', 'printf "osascript %s\\n" "$*" >> "$MOCK_LOG"')
         self.stub('brew', '''
 printf '%s\\n' "$*" >> "$MOCK_LOG"
 if [ "${1:-}" = shellenv ]; then exit 0; fi
+if [ "${1:-}" = --caskroom ]; then printf '%s' "${MOCK_CASKROOM:-}"; exit 0; fi
+if [ "${1:-}" = --cellar ]; then printf '%s' "${MOCK_CELLAR:-}"; exit 0; fi
+if [ "${1:-}" = info ]; then printf '%s' "${BREW_INFO_JSON:-}"; exit 0; fi
 if [ "${1:-}" = bundle ]; then exit "${BREW_FAIL:-0}"; fi
 if [ "${1:-}" = list ]; then printf 'first\\nsecond\\n'; exit "${LIST_FAIL:-0}"; fi
-if [ "${1:-}" = outdated ]; then printf 'first\\nsecond\\n%s' "${PINNED_OUTDATED:-}"; exit "${LIST_FAIL:-0}"; fi
+if [ "${1:-}" = outdated ]; then
+  if [ -n "${STILL_OUTDATED_SET+x}" ] && [ "${#}" -gt 4 ]; then
+    printf '%s' "${STILL_OUTDATED_SET}"
+    exit "${LIST_FAIL:-0}"
+  fi
+  printf 'first\\nsecond\\n%s' "${PINNED_OUTDATED:-}"
+  exit "${LIST_FAIL:-0}"
+fi
 if [ "${1:-}" = upgrade ] && [ "${3:-}" = first ]; then exit "${CASK_FAIL:-0}"; fi
 exit 0
 ''')
-        self.stub('topgrade', 'exit "${TOPGRADE_FAIL:-0}"')
+        self.stub('topgrade', 'printf "topgrade brkc=%s %s\\n" "${TOPGRADE_SKIP_BRKC_NOTIFY:-}" "$*" >> "$MOCK_LOG"; exit "${TOPGRADE_FAIL:-0}"')
         self.stub('pip3', 'exit 0')
         # The production PATH is deliberately fixed for launchd. In copies only,
         # substitute mocks so tests cannot invoke real updaters or package installs.
@@ -77,7 +89,9 @@ exit 0
     def test_cask_failure_does_not_stop_other_casks_or_stamp_success(self):
         r = self.run_script('mac-update', '--force', CASK_FAIL='1')
         self.assertEqual(r.returncode, 1)
-        self.assertIn('upgrade --cask second', self.log.read_text())
+        log = self.log.read_text()
+        self.assertIn('upgrade --cask second', log)
+        self.assertIn('osascript', log)
         self.assertFalse((self.home / '.local/state/mac-update.last').exists())
 
     def test_success_stamps_and_dry_run_does_not(self):
@@ -105,10 +119,49 @@ exit 0
         self.assertFalse((self.home / '.local/state/mac-update.last').exists())
 
     def test_pinned_casks_are_not_upgraded_without_a_terminal(self):
-        r = self.run_script('mac-update', '--force', PINNED_OUTDATED='steam\n')
+        r = self.run_script('mac-update', '--force', PINNED_OUTDATED='steam\ngoogle-drive\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('steam (pinned', r.stdout)
+        self.assertIn('google-drive (pinned', r.stdout)
         self.assertNotIn('upgrade --cask steam', self.log.read_text())
+        self.assertNotIn('upgrade --cask google-drive', self.log.read_text())
+
+    def test_pkg_casks_detected_from_brew_info_are_held_for_sudo_and_notified(self):
+        info_json = json.dumps({
+            'casks': [{
+                'token': 'temurin@17',
+                'full_token': 'temurin@17',
+                'artifacts': [{'uninstall': [{'pkgutil': 'net.temurin.17.jdk'}]}, {'pkg': ['OpenJDK17U.pkg']}],
+            }]
+        })
+        self.stub('osascript', 'printf "osascript %s\\n" "$*" >> "$MOCK_LOG"')
+        r = self.run_script('mac-update', '--force', PINNED_OUTDATED='temurin@17\n', BREW_INFO_JSON=info_json)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('temurin@17 (needs sudo', r.stdout)
+        log = self.log.read_text()
+        self.assertNotIn('upgrade --cask temurin@17', log)
+        self.assertIn('osascript', log)
+        self.assertTrue((self.home / '.local/state/mac-update.last').exists())
+
+    def test_transient_prefetch_error_succeeds_when_cask_is_no_longer_outdated(self):
+        r = self.run_script('mac-update', '--force', CASK_FAIL='1', STILL_OUTDATED_SET='')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('+ first', r.stdout)
+        self.assertTrue((self.home / '.local/state/mac-update.last').exists())
+
+    def test_caskroom_sdks_are_disabled_in_topgrade(self):
+        caskroom = self.root / 'Caskroom'
+        cellar = self.root / 'Cellar'
+        (caskroom / 'flutter').mkdir(parents=True)
+        (caskroom / 'gcloud-cli').mkdir(parents=True)
+        (cellar / 'platformio').mkdir(parents=True)
+        r = self.run_script('mac-update', '--force', MOCK_CASKROOM=str(caskroom), MOCK_CELLAR=str(cellar))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn('brkc=true', log)
+        self.assertNotIn('--no-self-update', log)
+        self.assertIn('self_update', log)
+        self.assertIn('flutter gcloud platformio_core', log)
 
     def test_log_output_is_dated_and_has_no_colour_codes(self):
         r = self.run_script('mac-update', '--force')
@@ -149,24 +202,32 @@ exit 0
         self.assertIn('refusing to run', r.stderr)
         self.assertFalse(self.log.exists() and 'cleanup' in self.log.read_text())
 
-    def test_gradle_removes_whole_stale_versions_only(self):
-        files = self.home / '.gradle/caches/modules-2/files-2.1'
-        stale = files / 'g.old/mod/1.0'
-        fresh = files / 'g.new/mod/2.0'
-        mixed = files / 'g.mix/mod/3.0'
-        for d in (stale, fresh, mixed):
-            (d / 'sha').mkdir(parents=True)
-        (stale / 'sha/a.jar').write_text('x')
-        os.utime(stale / 'sha/a.jar', (1, 1))
-        (fresh / 'sha/a.jar').write_text('x')
-        (mixed / 'sha/a.jar').write_text('x')
-        os.utime(mixed / 'sha/a.jar', (1, 1))
-        (mixed / 'sha/a.pom').write_text('x')  # read recently: keeps the version
+    def test_gradle_prunes_superseded_stale_versions_and_keeps_newest_pinned_and_modules(self):
+        gradle = self.home / '.gradle'
+        stale_cache = gradle / 'caches/8.10'
+        stale_dist = gradle / 'wrapper/dists/gradle-8.10-all'
+        pinned_cache = gradle / 'caches/8.12'
+        newest_cache = gradle / 'caches/9.3.1'
+        modules_jar = gradle / 'caches/modules-2/files-2.1/g.old/mod/1.0/sha/a.jar'
+        for d in (stale_cache, stale_dist, pinned_cache, newest_cache, modules_jar.parent):
+            d.mkdir(parents=True)
+        for d in (stale_cache, pinned_cache, newest_cache):
+            gc = d / 'gc.properties'
+            gc.write_text('')
+            os.utime(gc, (1, 1))
+        os.utime(stale_dist, (1, 1))
+        modules_jar.write_text('x')
+        os.utime(modules_jar, (1, 1))
+        wrapper_props = self.home / 'Projects/app/android/gradle/wrapper/gradle-wrapper.properties'
+        wrapper_props.parent.mkdir(parents=True)
+        wrapper_props.write_text('distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip\n')
         r = self.run_script('mac-cleanup', '--force')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((files / 'g.old').exists())
-        self.assertTrue((fresh / 'sha/a.jar').exists())
-        self.assertTrue((mixed / 'sha/a.jar').exists())
+        self.assertFalse(stale_cache.exists())
+        self.assertFalse(stale_dist.exists())
+        self.assertTrue(pinned_cache.exists())
+        self.assertTrue(newest_cache.exists())
+        self.assertTrue(modules_jar.exists())
 
     def test_idle_gradle_daemon_allows_maintenance_busy_daemon_blocks(self):
         self.stub('pgrep', '[ "$2" = GradleDaemon ]')
@@ -182,7 +243,7 @@ exit 0
         self.assertTrue((self.home / '.local/state/mac-update.last').exists())
 
     def test_cleanup_handles_newline_path_and_preserves_recent_configs(self):
-        project = self.home / 'Projects/project'
+        project = self.home / 'Projects/mono/packages/sub'
         project.mkdir(parents=True)
         (project / 'pubspec.yaml').write_text('name: test\n')
         build = project / '.dart_tool/flutter_build'
@@ -190,15 +251,133 @@ exit 0
         old = build / 'old\nconfiguration'
         old.mkdir()
         os.utime(old, (1, 1))
-        for i in range(8):
-            (build / str(i)).mkdir()
+        rebuilt_in_place = build / 'rebuilt_old_dir'
+        (rebuilt_in_place / 'nested').mkdir(parents=True)
+        (rebuilt_in_place / 'nested/app.dill').write_text('fresh')
+        os.utime(rebuilt_in_place / 'nested', (1, 1))
+        os.utime(rebuilt_in_place, (1, 1))  # old dir mtimes, fresh deeply nested child file
+        for i in range(7):
+            d = build / str(i)
+            d.mkdir()
+            os.utime(d, (100 + i, 100 + i))
         r = self.run_script('mac-cleanup', '--dry-run')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(old.exists())
         r = self.run_script('mac-cleanup', '--force')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(old.exists())
+        self.assertTrue(rebuilt_in_place.exists())
         self.assertEqual(len(list(build.iterdir())), 8)
+
+    def test_cleanup_keeps_recent_agent_versions_prunes_stale_and_grok_and_agy_old(self):
+        now = time.time()
+        versions = self.home / '.local/share/claude/versions'
+        versions.mkdir(parents=True)
+        # 1.0.0 is old (>48h), 1.0.1 is recent (<48h), 1.0.2 is current linked
+        for name, ts in [('1.0.0', 100), ('1.0.1', now - 3600), ('1.0.2', now)]:
+            p = versions / name
+            p.write_text(name)
+            os.utime(p, (ts, ts))
+        # Orphaned legacy cursor-agent versions after migrating to ~/.grok
+        legacy_cursor = self.home / '.local/share/cursor-agent/versions/2026.11.30'
+        legacy_cursor.mkdir(parents=True)
+        os.utime(legacy_cursor, (100, 100))
+        # ~/.grok downloads + runtime hash directories
+        grok_dl = self.home / '.grok/downloads'
+        grok_rt = self.home / '.grok/runtime'
+        grok_bin = self.home / '.grok/bin'
+        for d in (grok_dl, grok_rt, grok_bin):
+            d.mkdir(parents=True)
+        old_hash = '1' * 64
+        cur_hash = '2' * 64
+        old_host = grok_dl / 'agent-host-2.0.9-macos-aarch64'
+        cur_host = grok_dl / 'agent-host-2.0.15-macos-aarch64'
+        old_host.write_text(f'bin-{old_hash}')
+        cur_host.write_text(f'bin-{cur_hash}')
+        os.utime(old_host, (100, 100))
+        os.utime(cur_host, (now, now))
+        (grok_bin / 'agent-host').symlink_to(pathlib.Path('../downloads') / cur_host.name)
+        for h, ts in [(old_hash, 100), (cur_hash, now)]:
+            rt = grok_rt / h
+            rt.mkdir()
+            os.utime(rt, (ts, ts))
+            (grok_rt / f'.lock-{h}').write_text('')
+            (grok_rt / f'.host-{h}@macos@host').write_text('')
+
+        bin_dir = self.home / '.local/bin'
+        bin_dir.mkdir(parents=True)
+        (bin_dir / 'claude').symlink_to(versions / '1.0.2')
+        (bin_dir / 'agent').symlink_to(grok_bin / 'agent-host')
+        (bin_dir / 'cursor-agent').symlink_to(grok_bin / 'agent-host')
+        (bin_dir / 'agy').write_text('current')
+        (bin_dir / 'agy.1795946894.old').write_text('old')
+
+        r = self.run_script('mac-cleanup', '--force')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((versions / '1.0.0').exists())
+        self.assertTrue((versions / '1.0.1').exists())
+        self.assertTrue((versions / '1.0.2').exists())
+        self.assertFalse(legacy_cursor.exists())
+        self.assertFalse(old_host.exists())
+        self.assertTrue(cur_host.exists())
+        self.assertFalse((grok_rt / old_hash).exists())
+        self.assertFalse((grok_rt / f'.lock-{old_hash}').exists())
+        self.assertFalse((grok_rt / f'.host-{old_hash}@macos@host').exists())
+        self.assertTrue((grok_rt / cur_hash).exists())
+        self.assertTrue((grok_rt / f'.lock-{cur_hash}').exists())
+        self.assertTrue((bin_dir / 'agy').exists())
+        self.assertFalse((bin_dir / 'agy.1795946894.old').exists())
+
+    def test_cleanup_prunes_stale_npx_environments_and_keeps_fresh_and_cacache(self):
+        stale_npx = self.home / '.npm/_npx/stale_env'
+        fresh_npx = self.home / '.npm/_npx/fresh_env'
+        cacache = self.home / '.npm/_cacache/content-v2/sha512/blob'
+        for d in (stale_npx, fresh_npx, cacache.parent):
+            d.mkdir(parents=True)
+        (stale_npx / 'package.json').write_text('{}')
+        os.utime(stale_npx / 'package.json', (1, 1))
+        os.utime(stale_npx, (1, 1))
+        (fresh_npx / 'package.json').write_text('{}')
+        cacache.write_text('cached')
+        os.utime(cacache, (1, 1))
+        r = self.run_script('mac-cleanup', '--force')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(stale_npx.exists())
+        self.assertTrue(fresh_npx.exists())
+        self.assertTrue(cacache.exists())
+
+    def test_agy_profile_home_unwraps_safely_without_touching_profile_auth(self):
+        auth_files = {}
+        for rel in ['.gemini/oauth_creds.json', '.agy-profile2/.gemini/oauth_creds.json', '.agy-profile3/.gemini/oauth_creds.json']:
+            p = self.home / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f'{{"profile":"{rel}"}}\n')
+            auth_files[p] = p.read_text()
+        profile_home = str(self.home / '.agy-profile3')
+        # Verify bash 3.2 PATH unwrapping preserves real ~/.local/bin without quotes corruption.
+        probe = subprocess.run(
+            ['/bin/bash', '-c', 'export PATH="/usr/bin:$HOME/.local/bin"; JOB=update; source "$1"; printf "%s" "$PATH"', '_', str(self.repo / 'bin/lib/maintenance.sh')],
+            env=dict(self.env, HOME=profile_home),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout, f'/usr/bin:{self.home}/.local/bin')
+        for script in ('mac-update', 'mac-cleanup'):
+            r = self.run_script(script, '--force', HOME=profile_home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.home / '.local/state/mac-update.last').exists())
+        self.assertTrue((self.home / '.local/state/mac-cleanup.last').exists())
+        self.assertFalse((self.home / '.agy-profile3/.local/state').exists())
+        for p, expected in auth_files.items():
+            self.assertEqual(p.read_text(), expected)
+
+    def test_help_flag_prints_usage_without_side_effects(self):
+        for script in ('mac-update', 'mac-cleanup'):
+            r = self.run_script(script, '--help')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f'{script} --force', r.stdout)
+        self.assertFalse((self.home / '.local/state/mac-update.last').exists())
+        self.assertFalse((self.home / '.local/state/mac-cleanup.last').exists())
 
     def test_install_preserves_identity_adds_include_and_is_idempotent(self):
         gitconfig = self.home / '.gitconfig'

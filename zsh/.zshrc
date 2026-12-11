@@ -146,11 +146,14 @@ if (( $+commands[fzf] )); then source <(fzf --zsh); fi
 #zoxide: 'z <fragment>' jumps to frequently used dirs
 if (( $+commands[zoxide] )); then eval "$(zoxide init zsh)"; fi
 
-alias agy2="HOME=$HOME/.agy-profile2 agy --dangerously-skip-permissions"
-
-alias agy3="HOME=$HOME/.agy-profile3 agy --dangerously-skip-permissions"
-
-alias agy1="agy --dangerously-skip-permissions"
+# Secondary Antigravity profiles have no ~/Library/Keychains of their own;
+# force file-based token storage so macOS never prompts "Keychain Not Found",
+# while keeping the primary profile on the login keychain.
+_agy_root="${HOME%/.agy-profile[0-9]*}"
+alias agy2="HOME=\"$_agy_root/.agy-profile2\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --dangerously-skip-permissions"
+alias agy3="HOME=\"$_agy_root/.agy-profile3\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --dangerously-skip-permissions"
+alias agy1="HOME=\"$_agy_root\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0 agy --dangerously-skip-permissions"
+unset _agy_root
 
 if [[ -o interactive ]] && [ -t 1 ] && [ -z "$ANTIGRAVITY_AGENT" ] && [ -z "$CLAUDECODE" ]; then
     ls

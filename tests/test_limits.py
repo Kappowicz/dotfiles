@@ -317,3 +317,38 @@ class LimitsTests(unittest.TestCase):
         self.assertIn(b"\033[?1049l", raw)
         self.assertNotIn(b"\033]4;", raw)
 
+    def test_probe_forces_file_token_storage_only_for_secondary_profiles(self):
+        (self.home / ".agy-profile2").mkdir()
+        bin_dir = self.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        env_log = self.root / "agy_env.jsonl"
+        agy_stub = bin_dir / "agy"
+        agy_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, time\n"
+            f"log = pathlib.Path({str(env_log)!r})\n"
+            "entry = {'home': os.environ.get('HOME'), 'force_file': os.environ.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE')}\n"
+            "with log.open('a') as f:\n"
+            "    f.write(json.dumps(entry) + '\\n')\n"
+            "name = 'agy2' if os.environ.get('HOME', '').endswith('.agy-profile2') else 'agy'\n"
+            "cache = pathlib.Path(os.environ['LIMITS_HOME']) / '.cache/agent_limits' / f'{name}.json'\n"
+            "cache.parent.mkdir(parents=True, exist_ok=True)\n"
+            "cache.write_text(json.dumps({'email': f'{name}@example.invalid', 'quota': {}}))\n"
+            "time.sleep(0.2)\n"
+        )
+        agy_stub.chmod(0o755)
+        prev = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+        try:
+            res = self.limits.fetch_agy_quotas(force_refresh=True, filter_target="agy-all", quiet=True)
+        finally:
+            if prev is None:
+                os.environ.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+            else:
+                os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = prev
+        self.assertEqual(res["agy"]["status"], "ok")
+        self.assertEqual(res["agy2"]["status"], "ok")
+        seen = {row["home"]: row["force_file"] for row in (json.loads(line) for line in env_log.read_text().splitlines())}
+        self.assertIsNone(seen[str(self.home)])
+        self.assertEqual(seen[str(self.home / ".agy-profile2")], "1")
+
