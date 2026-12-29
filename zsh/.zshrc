@@ -162,6 +162,11 @@ _agy_shared="GIT_CONFIG_GLOBAL=\"$_agy_root/.gitconfig\" GRADLE_USER_HOME=\"$_ag
 alias agy2="HOME=\"$_agy_root/.agy-profile2\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 $_agy_shared agy --dangerously-skip-permissions"
 alias agy3="HOME=\"$_agy_root/.agy-profile3\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 $_agy_shared agy --dangerously-skip-permissions"
 alias agy1="HOME=\"$_agy_root\" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0 agy --dangerously-skip-permissions"
+
+# Codex accounts: CODEX_HOME isolates login, config and history per profile.
+# Both skip approvals and the sandbox; plain 'codex' keeps the safe defaults.
+alias codex1="CODEX_HOME=\"$_agy_root/.codex\" codex --dangerously-bypass-approvals-and-sandbox"
+alias codex2="CODEX_HOME=\"$_agy_root/.codex-profile2\" codex --dangerously-bypass-approvals-and-sandbox"
 unset _agy_root _agy_shared
 
 if [[ -o interactive ]] && [ -t 1 ] && [ -z "$ANTIGRAVITY_AGENT" ] && [ -z "$CLAUDECODE" ]; then

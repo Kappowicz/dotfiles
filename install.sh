@@ -42,7 +42,7 @@ echo
 echo "This will replace the following with symlinks into this repo:"
 echo "  ~/.zshrc  ~/.zprofile  ~/.config/{git/ignore,ghostty,linearmouse,topgrade.toml}"
 echo "  ~/.ssh/config  VS Code and Cursor settings.json"
-echo "  ~/.local/bin/{mac-update,mac-cleanup,mac-settings,mac-backup,limits,wlimits}"
+echo "  ~/.local/bin/{mac-update,mac-cleanup,mac-settings,mac-backup,gbackup,limits,wlimits}"
 echo "  status-line scripts in ~/.claude and ~/.gemini/antigravity-cli"
 echo "    (also under ~/.agy-profile2 and ~/.agy-profile3, only if they already exist)"
 echo "Existing files are backed up, not deleted."
@@ -55,8 +55,9 @@ echo "  - installs oh-my-zsh and two zsh plugins"
 echo "  - creates ~/.gitconfig from a template when missing, and copies default"
 echo "    Claude Code, Codex and Antigravity settings where none exist yet"
 echo "  - applies the macOS preferences in macos/settings.json (skip: --no-settings)"
-echo "  - installs two launchd agents that update and clean"
-echo "    up weekly                                           (skip: --no-agents)"
+echo "  - compiles ~/.local/bin/screen-ocr from macos/screen-ocr.swift"
+echo "  - installs launchd agents (weekly update/cleanup and"
+echo "    the Cmd+Shift+E screen-ocr hotkey daemon)           (skip: --no-agents)"
 echo
 if [ "$ASSUME_YES" -eq 0 ]; then
     read -r -p "Continue? [y/N] " reply
@@ -128,7 +129,7 @@ link_file "${DOTFILES_DIR}/cursor/settings.json" "$HOME/Library/Application Supp
 link_file "${DOTFILES_DIR}/ssh/config" "$HOME/.ssh/config"
 chmod 600 "${DOTFILES_DIR}/ssh/config" 2>/dev/null || true
 
-for script in mac-update mac-cleanup mac-settings mac-backup limits wlimits; do
+for script in mac-update mac-cleanup mac-settings mac-backup gbackup limits wlimits; do
     link_file "${DOTFILES_DIR}/bin/$script" "$HOME/.local/bin/$script"
 done
 group_done "Configuration links and Git include" "$FAILURES_BEFORE"
@@ -137,6 +138,26 @@ setup_agent_configs
 if [ "$SKIP_SETTINGS" -eq 0 ]; then
     run_step "macOS preferences" "${DOTFILES_DIR}/bin/mac-settings" apply
 fi
+
+build_screen_ocr() {
+    local src="${DOTFILES_DIR}/macos/screen-ocr.swift"
+    local dst="$HOME/.local/bin/screen-ocr"
+    local tmp
+    [ -f "$src" ] || return 1
+    if [ -x "$dst" ] && [ ! "$src" -nt "$dst" ]; then
+        return 0
+    fi
+    echo "==> Building screen-ocr..."
+    tmp=$(mktemp "$HOME/.local/bin/.screen-ocr.XXXXXX") || return 1
+    if swiftc -O -framework AppKit -framework Carbon -framework CoreML -framework Vision -framework ImageIO -o "$tmp" "$src"; then
+        chmod 755 "$tmp"
+        mv "$tmp" "$dst"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+run_step "Build screen-ocr" build_screen_ocr
 
 # ------------------------------------------------------------------------------
 # 6. LaunchAgents

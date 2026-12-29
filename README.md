@@ -56,8 +56,11 @@ The script asks for confirmation, then:
    run `agy2` / `agy3` once to sign in, then re-run `install.sh`.
 7. Restores the preferences in `macos/settings.json`, backing up changed domains
    under `~/.local/state/dotfiles/preferences/`.
-8. Installs two launchd agents, resolving `__HOME__` to the current user.
-9. Prints an installation report and returns nonzero if a recorded step fails.
+8. Compiles `~/.local/bin/screen-ocr` from `macos/screen-ocr.swift` (native
+   Apple Vision OCR with a global `⌘⇧E` hotkey daemon).
+9. Installs the launchd agents (weekly maintenance + `screen-ocr`), resolving
+   `__HOME__` to the current user.
+10. Prints an installation report and returns nonzero if a recorded step fails.
 
 Flags: `--yes` skips the prompt; `--no-brew` skips Homebrew installation and
 packages; `--no-cli`, `--no-settings`, and `--no-agents` skip the respective steps.
@@ -136,7 +139,9 @@ dotfiles/
 ├── claude/                   # Portable settings, status line and hook
 ├── codex/config.toml         # Portable defaults without project trust paths
 ├── antigravity/              # CLI settings and portable quota status line
-├── macos/settings.json       # Allowlisted macOS and Rectangle preferences
+├── macos/
+│   ├── settings.json         # Allowlisted macOS and Rectangle preferences
+│   └── screen-ocr.swift      # Native Apple Vision screen OCR tool & Cmd+Shift+E daemon
 ├── exports/README.md         # App export/import instructions
 ├── RECOVERY.md               # Reset and private-data recovery checklist
 ├── tests/                    # Isolated regression checks
@@ -152,7 +157,7 @@ dotfiles/
 │   ├── wlimits               # Live alternate-screen wrapper for `limits -w`
 │   └── lib/                  # Shared shell code: install-common.sh (both installers),
 │                             #   maintenance.sh (mac-update, mac-cleanup)
-└── launchd/                  # Agent templates for the two scripts
+└── launchd/                  # Agent templates (update, cleanup, screen-ocr)
 ```
 
 ## Maintenance jobs

@@ -71,6 +71,16 @@ exit 0
         for plugin in ['zsh-autosuggestions', 'zsh-syntax-highlighting']:
             (self.home / '.oh-my-zsh/custom/plugins' / plugin).mkdir(parents=True)
         self.stub('launchctl', 'printf "%s\\n" "$*" >> "$MOCK_LOG"; [ "$1" = bootout ] && exit 0; exit "${LAUNCH_FAIL:-0}"')
+        self.stub('swiftc', '''
+printf "swiftc %s\\n" "$*" >> "$MOCK_LOG"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+[ -n "$out" ] && printf '#!/bin/sh\\nexit 0\\n' > "$out"
+exit "${SWIFTC_FAIL:-0}"
+''')
 
     def stub(self, name, body):
         p = self.mock / name
@@ -387,14 +397,23 @@ exit 0
         self.assertIn('Existing User', gitconfig.read_text())
         shared = str(self.repo / 'git/.gitconfig')
         self.assertEqual(gitconfig.read_text().count(shared), 1)
+        expected_bins = {
+            'local.dotfiles.cleanup.plist': 'mac-cleanup',
+            'local.dotfiles.update.plist': 'mac-update',
+            'local.dotfiles.screen-ocr.plist': 'screen-ocr',
+        }
         for template in (self.repo / 'launchd').glob('*.plist'):
             data = plistlib.loads((self.home / 'Library/LaunchAgents' / template.name).read_bytes())
-            self.assertEqual(data['ProgramArguments'][0], str(self.home / '.local/bin' / ('mac-cleanup' if 'cleanup' in template.name else 'mac-update')))
+            self.assertEqual(data['ProgramArguments'][0], str(self.home / '.local/bin' / expected_bins[template.name]))
+        self.assertTrue((self.home / '.local/bin/screen-ocr').exists())
+        swiftc_runs_first = self.log.read_text().count('swiftc ')
+        self.assertEqual(swiftc_runs_first, 1)
         before = list(self.home.rglob('*.backup-*'))
         r = self.run_script('install', '--yes', '--no-brew', '--no-cli', '--no-settings')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(gitconfig.read_text().count(shared), 1)
         self.assertEqual(list(self.home.rglob('*.backup-*')), before)
+        self.assertEqual(self.log.read_text().count('swiftc '), 1)
         self.assertEqual(self.git_excludesfile(gitconfig), [str(self.home / '.config/git/ignore')])
 
     def git_excludesfile(self, gitconfig):

@@ -85,6 +85,7 @@
     ```bash
     launchctl print gui/$(id -u)/local.dotfiles.update
     launchctl print gui/$(id -u)/local.dotfiles.cleanup
+    launchctl print gui/$(id -u)/local.dotfiles.screen-ocr
     mac-update --dry-run
     mac-cleanup --dry-run
     brew services list

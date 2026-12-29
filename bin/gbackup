@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Pack a folder into an encrypted 7z and upload it through Google Drive.
+#
+#   gbackup <folder>           # pack, encrypt, test, upload, wait
+#   gbackup --move <folder>    # same, then delete the folder once uploaded
+#
+# Restore: 7zz x backup-NNN.7z   (asks for the password)
+#
+# Contents and file names are encrypted; the archive gets a neutral name. Which
+# folder went where is noted locally in ~/.config/gbackup/index.tsv.
+# The password lives in ~/.config/gbackup/password. This repo is public, so it
+# must never be written here, and never to Google Drive.
+set -euo pipefail
+umask 077
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+die() { echo "gbackup: $*" >&2; exit 1; }
+
+MOVE=0
+if [ "${1:-}" = --move ]; then MOVE=1; shift; fi
+if [ $# -ne 1 ]; then echo "Usage: gbackup [--move] <folder>" >&2; exit 2; fi
+[ -d "$1" ] && [ ! -L "$1" ] || die "not a folder: $1"
+SRC=$(cd "$1" && pwd -P)
+case "$SRC" in /|"$HOME"|"$HOME/Library"*) die "refusing to pack $SRC" ;; esac
+
+CONF="$HOME/.config/gbackup"
+[ -s "$CONF/password" ] || die "no password in $CONF/password"
+PASS=$(cat "$CONF/password")
+DEST="${GBACKUP_DEST:-}"
+if [ -z "$DEST" ]; then
+  for d in "$HOME/Library/CloudStorage"/GoogleDrive-*/"My Drive/06_Backupy_i_Dyski"; do
+    if [ -d "$d" ]; then DEST="$d"; break; fi
+  done
+fi
+[ -d "$DEST" ] || die "Google Drive folder not found"
+
+# Reports whether the File Provider has finished uploading a file.
+STAT="$HOME/.cache/gbackup/uploaded"
+if [ ! -x "$STAT" ]; then
+  mkdir -p "$(dirname "$STAT")"
+  cat > "$STAT.swift" <<'SWIFT'
+import Foundation
+let v = try URL(fileURLWithPath: CommandLine.arguments[1]).resourceValues(
+  forKeys: [.ubiquitousItemIsUploadedKey, .ubiquitousItemUploadingErrorKey])
+if let e = v.ubiquitousItemUploadingError { print("error: \(e.localizedDescription)") }
+else { print(v.ubiquitousItemIsUploaded == true ? "yes" : "no") }
+SWIFT
+  swiftc -o "$STAT" "$STAT.swift"
+fi
+
+# Path, size and mtime of everything, to notice changes made while uploading.
+snapshot() { (cd "$SRC" && find . ! -type d -exec /usr/bin/stat -f '%N|%z|%m' {} + | LC_ALL=C sort); }
+
+NEED=$(du -sk "$SRC" | cut -f1)
+FREE=$(/bin/df -k "$HOME" | awk 'NR==2 {print $4}')
+[ "$FREE" -gt $((NEED + 1048576)) ] || die "not enough free space (need $((NEED / 1048576 + 1)) GB + 1 GB spare)"
+
+TMP=$(mktemp -d "$HOME/.cache/gbackup/work.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+snapshot > "$TMP/before"
+
+echo "Packing $SRC"
+(cd "$(dirname "$SRC")" && 7zz a -t7z -mx=1 -mhe=on -snl -bso0 -p"$PASS" "$TMP/out.7z" "./$(basename "$SRC")")
+echo "Testing"
+7zz t -bso0 -p"$PASS" "$TMP/out.7z" || die "archive test failed"
+if 7zz l -p"not-the-password" "$TMP/out.7z" >/dev/null 2>&1; then die "file names are readable without the password"; fi
+WANT=$(wc -l < "$TMP/before" | tr -d ' ')
+GOT=$(7zz l -slt -p"$PASS" "$TMP/out.7z" | grep -c '^Attributes = [^D]' || true)
+[ "$WANT" = "$GOT" ] || die "archive has $GOT files, folder has $WANT"
+
+n=1
+while :; do
+  NAME=$(printf 'backup-%03d.7z' "$n")
+  if [ ! -e "$DEST/$NAME" ] && ! grep -q "^$NAME	" "$CONF/index.tsv" 2>/dev/null; then break; fi
+  n=$((n + 1))
+done
+mv -n "$TMP/out.7z" "$DEST/$NAME"
+[ ! -e "$TMP/out.7z" ] || die "could not move the archive to $DEST"
+printf '%s\t%s\t%s\n' "$NAME" "$(date +%F)" "$SRC" >> "$CONF/index.tsv"
+
+echo "Uploading $NAME"
+while :; do
+  [ -e "$DEST/$NAME" ] || die "$NAME disappeared; $SRC was kept"
+  STATE=$("$STAT" "$DEST/$NAME") || die "cannot read the upload state; $SRC was kept"
+  case "$STATE" in
+    yes) break ;;
+    error*) die "upload failed ($STATE); $SRC was kept" ;;
+  esac
+  sleep 15
+done
+echo "Uploaded: $DEST/$NAME"
+
+if [ "$MOVE" -eq 1 ]; then
+  snapshot > "$TMP/after"
+  cmp -s "$TMP/before" "$TMP/after" || die "folder changed since packing; $SRC was kept"
+  rm -rf "$SRC"
+  echo "Deleted $SRC"
+fi
