@@ -4,12 +4,15 @@ limits - Sprawdza i wyświetla pozostałe limity dla agentów AI:
   1. agent  (Cursor CLI)
   2. claude (Claude Code CLI)
   3. codex  (Codex CLI)
-  4. agy    (Google Antigravity - profil główny)
-  5. agy2   (Google Antigravity - profil 2, jeśli skonfigurowany)
-  6. agy3   (Google Antigravity - profil 3, jeśli skonfigurowany)
+  4. codex2 (Codex CLI - profil 2, jeśli skonfigurowany)
+  5. agy    (Google Antigravity - profil główny)
+  6. agy2   (Google Antigravity - profil 2, jeśli skonfigurowany)
+  7. agy3   (Google Antigravity - profil 3, jeśli skonfigurowany)
+  8. vertex (kredyty Google Cloud dla opencode, jeśli skonfigurowane)
 """
 
 import argparse
+import calendar
 import concurrent.futures
 from datetime import datetime, timezone
 import io
@@ -32,6 +35,10 @@ import urllib.request
 REAL_HOME = os.environ.get("LIMITS_HOME", pwd.getpwuid(os.getuid()).pw_dir)
 CACHE_DIR = os.path.join(REAL_HOME, ".cache", "agent_limits")
 
+# Zwykłe `limits` nie uruchamia agy, gdy jego cache jest młodszy niż tyle sekund.
+AGY_CACHE_TTL = 120
+ORPHAN_TMP_AGE = 3600
+
 AGY_PROFILES = [
     {
         "name": "agy",
@@ -53,18 +60,39 @@ AGY_PROFILES = [
     },
 ]
 
+# Katalogi CODEX_HOME; te same ścieżki co aliasy codex1/codex2 w zsh/.zshrc.
+CODEX_PROFILES = [
+    {
+        "name": "codex",
+        "dir": ".codex",
+        "cache": "codex_quota.json",
+        "optional": False,
+    },
+    {
+        "name": "codex2",
+        "dir": ".codex-profile2",
+        "cache": "codex2_quota.json",
+        "optional": True,
+    },
+]
+
 VALID_TARGETS = (
     "all",
     "agent",
     "cursor",
     "claude",
     "codex",
+    "codex1",
+    "codex2",
+    "codex-all",
     "openai",
     "agy",
     "agy2",
     "agy3",
     "agy-all",
     "google",
+    "vertex",
+    "opencode",
 )
 
 # ANSI styling
@@ -175,13 +203,6 @@ def to_reset_seconds(value, age_seconds=0, now_ts=None):
     return parse_iso_duration(value, now_ts=ref)
 
 
-def format_reset_time(iso_str_or_sec, age_seconds=0, now_ts=None):
-    sec = to_reset_seconds(iso_str_or_sec, age_seconds=age_seconds, now_ts=now_ts)
-    if sec is None or sec <= 0:
-        return ""
-    return f"za {format_relative_seconds(sec)}"
-
-
 def format_window_label(limit_window_seconds, default_hours=5):
     if not limit_window_seconds:
         return f"Limit {default_hours}-godzinny:"
@@ -222,6 +243,23 @@ def write_json_atomic(path, data):
         except OSError:
             pass
         raise
+
+
+def cleanup_orphaned_tmp():
+    """Usuwa pliki *.json.tmp.<pid> po procesach ubitych w trakcie zapisu (głównie statusline.py)."""
+    cutoff = time.time() - ORPHAN_TMP_AGE
+    try:
+        with os.scandir(CACHE_DIR) as entries:
+            for entry in entries:
+                if not re.search(r"\.json\.tmp\.[\d.]+$", entry.name):
+                    continue
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def format_stale_note(res):
@@ -317,21 +355,9 @@ def read_claude_credentials(env):
     return None, None, last_err or "Brak poświadczeń Claude Code (uruchom 'claude')"
 
 
-def fetch_claude_quota(cache_ttl=0):
+def fetch_claude_quota():
     cache_file = os.path.join(CACHE_DIR, "claude_quota.json")
     now = time.time()
-    if cache_ttl > 0 and os.path.exists(cache_file):
-        try:
-            mtime = os.path.getmtime(cache_file)
-            if now - mtime < cache_ttl:
-                with open(cache_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                data["age_seconds"] = int(now - mtime)
-                sanitize_expired_claude_windows(data.get("usage"), now_ts=now)
-                return data
-        except Exception:
-            pass
-
     env = os.environ.copy()
     env["HOME"] = REAL_HOME
     token, oauth, cred_err = read_claude_credentials(env)
@@ -505,21 +531,9 @@ def read_cursor_token(env):
     return None, last_err or "Brak tokena Cursor (użyj 'agent login')"
 
 
-def fetch_cursor_quota(cache_ttl=0, force_refresh=False):
+def fetch_cursor_quota(force_refresh=False):
     cache_file = os.path.join(CACHE_DIR, "cursor_quota.json")
     now = time.time()
-    if cache_ttl > 0 and os.path.exists(cache_file):
-        try:
-            mtime = os.path.getmtime(cache_file)
-            if now - mtime < cache_ttl:
-                with open(cache_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                data["age_seconds"] = int(now - mtime)
-                sanitize_expired_cursor_usage(data.get("usage"), now_ts=now)
-                return data
-        except Exception:
-            pass
-
     env = os.environ.copy()
     env["HOME"] = REAL_HOME
 
@@ -628,34 +642,33 @@ def sanitize_expired_codex_windows(usage, age_seconds=0, now_ts=None):
         rate_limit["allowed"] = True
 
 
-def fetch_codex_quota(cache_ttl=0):
-    cache_file = os.path.join(CACHE_DIR, "codex_quota.json")
-    now = time.time()
-    if cache_ttl > 0 and os.path.exists(cache_file):
-        try:
-            mtime = os.path.getmtime(cache_file)
-            if now - mtime < cache_ttl:
-                with open(cache_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                data["age_seconds"] = int(now - mtime)
-                sanitize_expired_codex_windows(
-                    data.get("usage"), age_seconds=data["age_seconds"], now_ts=now
-                )
-                return data
-        except Exception:
-            pass
+def select_codex_profiles(filter_target="all"):
+    if filter_target in ("codex", "codex1"):
+        return CODEX_PROFILES[:1]
+    if filter_target == "codex2":
+        return CODEX_PROFILES[1:]
+    if filter_target not in ("all", "codex-all", "openai"):
+        return []
+    return [
+        p for p in CODEX_PROFILES if not p["optional"] or os.path.isdir(os.path.join(REAL_HOME, p["dir"]))
+    ]
 
+
+def fetch_codex_quota(profile=CODEX_PROFILES[0]):
+    name = profile["name"]
+    cache_file = os.path.join(CACHE_DIR, profile["cache"])
+    now = time.time()
     res_data = {
         "status": "ok",
-        "agent": "codex",
+        "agent": name,
         "account": "Codex",
         "details": {},
     }
 
-    auth_file = os.path.join(REAL_HOME, ".codex", "auth.json")
+    auth_file = os.path.join(REAL_HOME, profile["dir"], "auth.json")
     if not os.path.exists(auth_file):
         res_data["status"] = "error"
-        res_data["error"] = "Brak pliku ~/.codex/auth.json (użyj 'codex login')"
+        res_data["error"] = f"Brak pliku ~/{profile['dir']}/auth.json (użyj '{name} login')"
         return res_data
 
     try:
@@ -672,7 +685,7 @@ def fetch_codex_quota(cache_ttl=0):
 
     if not token:
         res_data["status"] = "error"
-        res_data["error"] = "Brak tokena w ~/.codex/auth.json"
+        res_data["error"] = f"Brak tokena w ~/{profile['dir']}/auth.json (użyj '{name} login')"
         return res_data
 
     req = urllib.request.Request(
@@ -693,7 +706,7 @@ def fetch_codex_quota(cache_ttl=0):
             code = he.code
             he.close()
             if code == 401:
-                raise RuntimeError("token wygasł — uruchom 'codex', aby go odświeżyć") from None
+                raise RuntimeError(f"token wygasł — uruchom '{name}', aby go odświeżyć") from None
             raise
 
         res_data["usage"] = usage
@@ -886,14 +899,19 @@ def probe_all_agy(profiles_to_probe):
 
 def fetch_agy_quotas(force_refresh=False, fast_mode=False, filter_target="all", quiet=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
+    cleanup_orphaned_tmp()
     results = {}
+    probe_started = None
     profiles = select_agy_profiles(filter_target)
     profiles_needing_probe = []
 
     for prof in profiles:
         cache_file = os.path.join(CACHE_DIR, f"{prof['name']}.json")
-        need_probe = (force_refresh or not fast_mode) or not os.path.exists(cache_file)
-        if need_probe and not fast_mode and os.path.isdir(prof["home"]):
+        try:
+            fresh = time.time() - os.path.getmtime(cache_file) < AGY_CACHE_TTL
+        except OSError:
+            fresh = False
+        if not fast_mode and (force_refresh or not fresh) and os.path.isdir(prof["home"]):
             profiles_needing_probe.append(prof)
 
     if profiles_needing_probe and resolve_agy_binary():
@@ -901,6 +919,7 @@ def fetch_agy_quotas(force_refresh=False, fast_mode=False, filter_target="all", 
             probe_names = ", ".join(p["name"] for p in profiles_needing_probe)
             sys.stderr.write(f"\033[90m⏳ Odświeżam limity Antigravity ({probe_names})...\033[0m\r")
             sys.stderr.flush()
+        probe_started = time.time()
         probe_all_agy(profiles_needing_probe)
         if not quiet and sys.stderr.isatty():
             sys.stderr.write(" " * 64 + "\r")
@@ -922,6 +941,8 @@ def fetch_agy_quotas(force_refresh=False, fast_mode=False, filter_target="all", 
                     "data": cdata,
                     "age_seconds": age_seconds,
                 }
+                if probe_started and prof in profiles_needing_probe and mtime < probe_started - 0.05:
+                    results[prof["name"]]["stale"] = True
             except Exception as e:
                 results[prof["name"]] = {"status": "error", "profile": prof, "error": str(e)}
         elif not os.path.isdir(prof["home"]):
@@ -938,6 +959,285 @@ def fetch_agy_quotas(force_refresh=False, fast_mode=False, filter_target="all", 
             }
 
     return results
+
+
+# -------------------------------------------------------------
+# 5. Kredyty Google Cloud (opencode przez Vertex AI)
+# -------------------------------------------------------------
+# Google nie udostępnia salda kredytów w żadnym API, więc czytamy stronę Billing > Credits
+# w Google Chrome bez okna. Chrome działa na osobnym profilu (główny profil i Brave są
+# nietknięte), a sterujemy nim przez prywatny potok, bez otwartego portu.
+# Logowanie robi użytkownik: `limits vertex --login`.
+CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+GCP_CONFIG = os.path.join(REAL_HOME, ".config", "limits", "gcp.json")
+GCP_CHROME_PROFILE = os.path.join(REAL_HOME, ".local", "share", "limits", "chrome-profile")
+GCP_CACHE = os.path.join(CACHE_DIR, "gcp_credits.json")
+GCP_WATCH_TTL = 600
+GCP_PAGE_TIMEOUT = 25
+GCP_LOGIN_HINT = "brak logowania — uruchom 'limits vertex --login'"
+VERTEX_TARGETS = ("all", "vertex", "opencode")
+
+GCP_TABLE_JS = """JSON.stringify({host: location.host, rows:
+  [...document.querySelectorAll('table')].filter(t => t.innerText.includes('Remaining value'))
+  .flatMap(t => [...t.querySelectorAll('tr')])
+  .map(r => [...r.querySelectorAll('th,td')].map(c => c.innerText.trim()))})"""
+
+
+def read_gcp_billing_account():
+    try:
+        with open(GCP_CONFIG, encoding="utf-8") as f:
+            return json.load(f).get("billing_account") or None
+    except Exception:
+        return None
+
+
+def gcp_credits_url(account):
+    return f"https://console.cloud.google.com/billing/{account}/credits/all?hl=en"
+
+
+def parse_gcp_credits(rows):
+    """Zamienia wiersze tabeli Credits na listę kredytów; None, gdy tabela jeszcze się nie wczytała."""
+    header = next((r for r in rows if "Remaining value" in r), None)
+    if not header:
+        return None
+    col = {name: header.index(name) for name in ("Credit name", "Status", "Remaining value", "Original value", "Start date", "End date")}
+    credits = []
+    for row in rows:
+        if row is header or len(row) != len(header):
+            continue
+        amounts = []
+        for name in ("Remaining value", "Original value"):
+            digits = re.sub(r"[^\d.]", "", row[col[name]])
+            if not digits:
+                break
+            amounts.append(float(digits))
+        if len(amounts) != 2:
+            continue
+        dates = []
+        for name in ("Start date", "End date"):
+            try:
+                dates.append(datetime.strptime(row[col[name]], "%B %d, %Y").strftime("%Y-%m-%d"))
+            except ValueError:
+                dates.append(None)
+        credits.append(
+            {
+                "name": row[col["Credit name"]],
+                "status": row[col["Status"]],
+                "remaining": amounts[0],
+                "original": amounts[1],
+                "start": dates[0],
+                "end": dates[1],
+            }
+        )
+    return credits or None
+
+
+class ChromePipe:
+    """Minimalny klient CDP na --remote-debugging-pipe (JSON rozdzielany bajtem zerowym)."""
+
+    def __init__(self):
+        child_in, self.w = os.pipe()
+        self.r, child_out = os.pipe()
+        self.buf = b""
+        self.seq = 0
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    "/bin/bash", "-c", f'exec "$@" 3<&{child_in} 4>&{child_out}', "limits",
+                    CHROME_BIN, "--headless=new", "--remote-debugging-pipe",
+                    f"--user-data-dir={GCP_CHROME_PROFILE}",
+                    "--no-first-run", "--no-default-browser-check", "about:blank",
+                ],
+                pass_fds=(child_in, child_out),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            os.close(self.r)
+            os.close(self.w)
+            raise
+        finally:
+            os.close(child_in)
+            os.close(child_out)
+
+    def call(self, method, params=None, session=None, timeout=10):
+        self.seq += 1
+        msg = {"id": self.seq, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        os.write(self.w, json.dumps(msg).encode() + b"\0")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\0" in self.buf:
+                raw, self.buf = self.buf.split(b"\0", 1)
+                reply = json.loads(raw)
+                if reply.get("id") == self.seq:
+                    if "error" in reply:
+                        raise RuntimeError(f"Chrome: {reply['error'].get('message')}")
+                    return reply.get("result") or {}
+            if select.select([self.r], [], [], 0.2)[0]:
+                chunk = os.read(self.r, 65536)
+                if not chunk:
+                    raise RuntimeError("Chrome zakończył się przed odczytem")
+                self.buf += chunk
+        raise TimeoutError("Chrome nie odpowiada")
+
+    def close(self):
+        try:
+            self.call("Browser.close", timeout=3)
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
+        for fd in (self.r, self.w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def scrape_gcp_credits(account):
+    if not os.path.isdir(GCP_CHROME_PROFILE):
+        raise RuntimeError(GCP_LOGIN_HINT)
+    if not os.path.exists(CHROME_BIN):
+        raise RuntimeError("brak Google Chrome w /Applications")
+    chrome = ChromePipe()
+    try:
+        target = chrome.call("Target.createTarget", {"url": gcp_credits_url(account)})["targetId"]
+        session = chrome.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        deadline = time.monotonic() + GCP_PAGE_TIMEOUT
+        previous, host, login_since = None, "", None
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            try:
+                res = chrome.call("Runtime.evaluate", {"expression": GCP_TABLE_JS, "returnByValue": True}, session)
+                page = json.loads(res["result"]["value"])
+            except (RuntimeError, KeyError, ValueError):
+                if chrome.proc.poll() is not None:
+                    raise
+                continue  # strona jest w trakcie przeładowania
+            host = page["host"]
+            if host == "accounts.google.com":
+                # Zalogowana sesja też przelatuje tędy na chwilę, więc nie poddajemy się od razu.
+                login_since = login_since or time.monotonic()
+                if time.monotonic() - login_since > 5:
+                    raise RuntimeError(GCP_LOGIN_HINT)
+                continue
+            login_since = None
+            credits = parse_gcp_credits(page["rows"])
+            if credits and credits == previous:  # dwa zgodne odczyty = tabela skończyła się wczytywać
+                return credits
+            previous = credits
+        if host == "accounts.google.com":
+            raise RuntimeError(GCP_LOGIN_HINT)
+        raise RuntimeError("strona Credits nie wczytała tabeli")
+    finally:
+        chrome.close()
+
+
+def read_gcp_cache(account):
+    try:
+        mtime = os.path.getmtime(GCP_CACHE)
+        with open(GCP_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("billing_account") != account:
+            return None
+        data["age_seconds"] = max(0, int(time.time() - mtime))
+        return data
+    except Exception:
+        return None
+
+
+def fetch_gcp_credits(max_age=0):
+    """None, gdy kredyty nie są skonfigurowane. max_age > 0 pozwala użyć świeżego cache (wlimits)."""
+    account = read_gcp_billing_account()
+    if not account:
+        return None
+    cached = read_gcp_cache(account)
+    if cached and cached["age_seconds"] < max_age:
+        return cached
+
+    import fcntl
+
+    lock = None
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        lock = open(os.path.join(CACHE_DIR, "gcp_credits.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError("inne limits właśnie czyta kredyty") from None
+        data = {
+            "status": "ok",
+            "agent": "vertex",
+            "billing_account": account,
+            "credits": scrape_gcp_credits(account),
+        }
+        write_json_atomic(GCP_CACHE, data)
+        return data
+    except Exception as e:
+        if cached:
+            cached["stale"] = True
+            cached["stale_error"] = str(e)
+            return cached
+        return {"status": "error", "agent": "vertex", "error": str(e)}
+    finally:
+        if lock:
+            lock.close()
+
+
+def gcp_login():
+    """Otwiera zwykłe okno Chrome z osobnym profilem; loguje się użytkownik."""
+    account = read_gcp_billing_account()
+    if not account:
+        sys.exit(f'Brak {GCP_CONFIG}. Wpisz tam: {{"billing_account": "XXXXXX-XXXXXX-XXXXXX"}}')
+    if not os.path.exists(CHROME_BIN):
+        sys.exit("Brak Google Chrome w /Applications")
+    os.makedirs(GCP_CHROME_PROFILE, mode=0o700, exist_ok=True)
+    print("Zaloguj się w oknie Chrome. Gdy zobaczysz tabelę kredytów, zamknij Chrome przez Cmd+Q.")
+    subprocess.run(
+        [
+            CHROME_BIN, f"--user-data-dir={GCP_CHROME_PROFILE}",
+            "--no-first-run", "--no-default-browser-check", gcp_credits_url(account),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def available_gcp_credits(res):
+    today = datetime.now().strftime("%Y-%m-%d")
+    return [
+        c for c in (res or {}).get("credits") or []
+        if c["status"] == "Available" and (not c.get("end") or c["end"] >= today)
+    ]
+
+
+def next_gcp_topup(res):
+    """Google nie podaje daty doładowania: liczymy miesiąc od ostatniego miesięcznego kredytu."""
+    starts = [
+        c["start"] for c in (res or {}).get("credits") or []
+        if c.get("start") and "monthly" in c.get("name", "").lower()
+    ]
+    if not starts:
+        return None
+    last = datetime.strptime(max(starts), "%Y-%m-%d").date()
+    year, month = (last.year + 1, 1) if last.month == 12 else (last.year, last.month + 1)
+    return last.replace(year=year, month=month, day=min(last.day, calendar.monthrange(year, month)[1]))
+
+
+def gcp_remaining_pct(res):
+    credits = available_gcp_credits(res)
+    original = sum(c["original"] for c in credits)
+    return 100.0 * sum(c["remaining"] for c in credits) / original if original else 0.0
 
 
 # -------------------------------------------------------------
@@ -1006,9 +1306,68 @@ def rem_7d_agy(res):
 
 
 # -------------------------------------------------------------
+# Blokady: czy agenta da się teraz użyć i kiedy wróci
+# -------------------------------------------------------------
+def agy_window_exhausted(q):
+    if not isinstance(q, dict):
+        return False
+    rem = q.get("remaining_fraction")
+    return bool(q.get("disabled")) or (rem is not None and float(rem) <= 0.0)
+
+
+def blocked_windows(name, res):
+    """Lista (rodzaj okna, sekundy do resetu albo None) dla wyczerpanych okien agenta."""
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
+        return []
+    now = time.time()
+    usage = res.get("usage") or {}
+    out = []
+    if name == "claude":
+        for key, kind in (("five_hour", "5h"), ("seven_day", "7d")):
+            win = usage.get(key) or {}
+            if limit_exhausted(win.get("utilization")) or win.get("locked_reason"):
+                out.append((kind, to_reset_seconds(win.get("resets_at"), now_ts=now)))
+    elif name == "agent":
+        if limit_exhausted((usage.get("planUsage") or {}).get("totalPercentUsed")):
+            end_ms = usage.get("billingCycleEnd")
+            out.append(("cykl", int(end_ms) / 1000.0 - now if end_ms else None))
+    elif name.startswith("codex"):
+        if (usage.get("credits") or {}).get("has_credits"):
+            return []  # po wyczerpaniu okna Codex działa dalej na kredytach
+        rate_limit = usage.get("rate_limit") or {}
+        for key, default in (("primary_window", 18000), ("secondary_window", 604800)):
+            win = rate_limit.get(key) or {}
+            if limit_exhausted(win.get("used_percent")):
+                wsec = int(win.get("limit_window_seconds") or default)
+                kind = f"{wsec // 86400}d" if wsec >= 86400 else f"{max(1, round(wsec / 3600))}h"
+                sec = codex_window_remaining_seconds(win, age_seconds=res.get("age_seconds", 0), now_ts=now)
+                out.append((kind, sec))
+    elif name == "vertex":
+        if sum(c["remaining"] for c in available_gcp_credits(res)) <= 0:
+            out.append(("kredyty", None))
+    elif name.startswith("agy"):
+        quota = (res.get("data") or {}).get("quota") or {}
+        for key, kind in (("gemini-5h", "5h"), ("gemini-weekly", "7d")):
+            q = quota.get(key)
+            if agy_window_exhausted(q):
+                out.append((kind, q.get("reset_in_seconds")))
+    return out
+
+
+def sort_key(name, res, rem_7d):
+    """Najpierw dostępni (najwięcej 7d u góry), potem zablokowani (najszybszy powrót), na końcu błędy."""
+    if not res or res.get("status") != "ok" or res.get("placeholder"):
+        return (2, 0.0)
+    blocked = blocked_windows(name, res)
+    if blocked:
+        return (1, max(math.inf if sec is None else float(sec) for _, sec in blocked))
+    return (0, -rem_7d)
+
+
+# -------------------------------------------------------------
 # Reset timeline (7d / multi-day + agent cycle)
 # -------------------------------------------------------------
-def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, filter_target):
+def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, filter_target, vertex_res=None):
     """Zbiera resety: limity wielodniowe/weekly + odnowienie cyklu agenta."""
     events = []
     now = time.time()
@@ -1037,14 +1396,12 @@ def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, fi
         if sec and sec > 0 and (u7 is None or float(u7) > 0.1):
             events.append({"sec": float(sec), "name": "claude", "kind": "7d", "color": MAGENTA})
 
-    if (
-        codex_res
-        and codex_res.get("status") == "ok"
-        and not codex_res.get("placeholder")
-        and filter_target in ("all", "codex", "openai")
-    ):
-        rl = (codex_res.get("usage") or {}).get("rate_limit") or {}
-        age = codex_res.get("age_seconds", 0)
+    for prof in select_codex_profiles(filter_target):
+        res = (codex_res or {}).get(prof["name"])
+        if not res or res.get("status") != "ok" or res.get("placeholder"):
+            continue
+        rl = (res.get("usage") or {}).get("rate_limit") or {}
+        age = res.get("age_seconds", 0)
         sw = rl.get("secondary_window")
         pw = rl.get("primary_window")
         target_win = None
@@ -1062,7 +1419,7 @@ def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, fi
             u = target_win.get("used_percent")
             rem_sec = codex_window_remaining_seconds(target_win, age_seconds=age, now_ts=now)
             if rem_sec and rem_sec > 0 and (u is None or float(u) > 0.1):
-                events.append({"sec": float(rem_sec), "name": "codex", "kind": kind, "color": GREEN})
+                events.append({"sec": float(rem_sec), "name": prof["name"], "kind": kind, "color": GREEN})
 
     for a_name in ("agy", "agy2", "agy3"):
         if a_name not in (agy_res or {}):
@@ -1087,6 +1444,23 @@ def collect_reset_timeline_events(cursor_res, claude_res, codex_res, agy_res, fi
 
         if candidates:
             events.append({"sec": min(candidates), "name": a_name, "kind": "7d", "color": CYAN})
+
+    if filter_target in VERTEX_TARGETS:
+        topup = next_gcp_topup(vertex_res)
+        sec = datetime(topup.year, topup.month, topup.day).timestamp() - now if topup else 0
+        if sec > 0:
+            events.append({"sec": sec, "name": "vertex", "kind": "kredyty", "color": YELLOW})
+
+    # Krótkie okna (5h) tylko wtedy, gdy właśnie blokują agenta.
+    short = [("claude", claude_res, MAGENTA, ("all", "claude"))]
+    short += [(p["name"], (codex_res or {}).get(p["name"]), GREEN, None) for p in select_codex_profiles(filter_target)]
+    short += [(n, (agy_res or {}).get(n), CYAN, ("all", "agy-all", "google", n)) for n in ("agy", "agy2", "agy3")]
+    for name, res, color, targets in short:
+        if targets and filter_target not in targets:
+            continue
+        for kind, sec in blocked_windows(name, res):
+            if kind.endswith("h") and sec and sec > 0:
+                events.append({"sec": float(sec), "name": name, "kind": kind, "color": color})
 
     events.sort(key=lambda e: e["sec"])
     return events
@@ -1222,11 +1596,25 @@ def print_loading_row(label):
     print(f"  • {label:<19} {render_bar(None)} {DIM}  …%{RESET} {DIM}ładowanie…{RESET}")
 
 
-def weekly_limit_exhausted(used_pct):
-    """True gdy okno 7d/weekly jest wyczerpane — wtedy krótsze okno i tak nie działa."""
-    if used_pct is None:
-        return False
-    return float(used_pct) >= 100.0
+def limit_exhausted(used_pct):
+    return used_pct is not None and float(used_pct) >= 100.0
+
+
+def print_window_row(label, used_pct, sec=None, blocked_reason=None):
+    """Wiersz okna limitu. `blocked_reason` = blokada z innego powodu niż zużycie tego okna."""
+    when = f"za {format_relative_seconds(sec)}" if sec and sec > 0 else ""
+    if blocked_reason or limit_exhausted(used_pct):
+        reason = blocked_reason or "limit wyczerpany"
+        back = f", wraca {when}" if when and not blocked_reason else ""
+        print(f"  • {label:<19} {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}({reason}{back}){RESET}")
+    elif used_pct is not None:
+        used = max(0.0, float(used_pct))
+        rem = max(0.0, 100.0 - used)
+        reset = f" {DIM}(reset: {when}){RESET}" if when else ""
+        print(
+            f"  • {label:<19} {render_bar(rem)} {color_for_remaining(rem)}{BOLD}{rem:5.1f}%{RESET} "
+            f"pozostało {DIM}(zużyto {used:.1f}%){RESET}{reset}"
+        )
 
 
 def display_claude(res):
@@ -1255,25 +1643,18 @@ def display_claude(res):
     usage = res.get("usage", {})
     q5 = usage.get("five_hour") or {}
     q7 = usage.get("seven_day") or {}
-    u5 = q5.get("utilization")
     u7 = q7.get("utilization")
-    blocked_by_weekly = weekly_limit_exhausted(u7) or bool(q5.get("locked_reason"))
 
-    if blocked_by_weekly:
-        print(f"  • Limit 5-godzinny:   {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit 7-dniowy wyczerpany){RESET}")
-    elif u5 is not None:
-        rem5 = max(0.0, 100.0 - float(u5))
-        col5 = color_for_remaining(rem5)
-        reset5_str = format_reset_time(q5.get("resets_at"))
-        reset_label = f" {DIM}(reset: {reset5_str}){RESET}" if reset5_str else ""
-        print(f"  • Limit 5-godzinny:   {render_bar(rem5)} {col5}{BOLD}{rem5:5.1f}%{RESET} pozostało {DIM}(zużyto {u5:.1f}%){RESET}{reset_label}")
-
-    if u7 is not None:
-        rem7 = max(0.0, 100.0 - float(u7))
-        col7 = color_for_remaining(rem7)
-        reset7_str = format_reset_time(q7.get("resets_at"))
-        reset_label = f" {DIM}(reset: {reset7_str}){RESET}" if reset7_str else ""
-        print(f"  • Limit 7-dniowy:     {render_bar(rem7)} {col7}{BOLD}{rem7:5.1f}%{RESET} pozostało {DIM}(zużyto {u7:.1f}%){RESET}{reset_label}")
+    reason5 = None
+    if limit_exhausted(u7):
+        reason5 = "limit 7-dniowy wyczerpany"
+    elif q5.get("locked_reason") and not limit_exhausted(q5.get("utilization")):
+        reason5 = f"blokada: {q5['locked_reason']}"
+    print_window_row("Limit 5-godzinny:", q5.get("utilization"), to_reset_seconds(q5.get("resets_at")), reason5)
+    print_window_row("Limit 7-dniowy:", u7, to_reset_seconds(q7.get("resets_at")))
+    for key, label in (("seven_day_opus", "Opus 7d:"), ("seven_day_sonnet", "Sonnet 7d:")):
+        win = usage.get(key) or {}
+        print_window_row(label, win.get("utilization"), to_reset_seconds(win.get("resets_at")))
 
 
 def display_cursor(res):
@@ -1312,14 +1693,13 @@ def display_cursor(res):
     if tot_used is not None:
         rem_tot = max(0.0, 100.0 - float(tot_used))
         col_tot = color_for_remaining(rem_tot)
-        limit_cents = plan.get("limit") if plan.get("limit") is not None else plan.get("includedSpend", 0)
         if plan.get("totalSpend") is not None:
             spend_cents = plan["totalSpend"]
         elif plan.get("limit") is not None and plan.get("remaining") is not None:
             spend_cents = max(0, plan["limit"] - plan["remaining"])
         else:
             spend_cents = 0
-        spend_str = f" {DIM}(${spend_cents / 100:.2f} / ${(limit_cents or 0) / 100:.2f}){RESET}"
+        spend_str = f" {DIM}(wydano ${spend_cents / 100:.2f}){RESET}"
         print(f"  • {'Całkowite użycie:':<19} {render_bar(rem_tot)} {col_tot}{BOLD}{rem_tot:5.1f}%{RESET} pozostało {DIM}(zużyto {tot_used:.1f}%){RESET}{spend_str}{cycle_str}")
 
     if auto_used is not None:
@@ -1333,7 +1713,7 @@ def display_cursor(res):
         print(f"  • {'Modele API (Named):':<19} {render_bar(rem_api)} {col_api}{BOLD}{rem_api:5.1f}%{RESET} pozostało {DIM}(zużyto {api_used:.1f}%){RESET}")
 
 
-def display_codex(res):
+def display_codex(res, name="codex"):
     email = res.get("email")
     plan = res.get("plan_type")
     acc = res.get("account") or "Codex"
@@ -1348,7 +1728,7 @@ def display_codex(res):
     acc_label = " · ".join(parts) if parts else ("…" if res.get("placeholder") else "Codex")
     stale_note = format_stale_note(res)
 
-    print(f"{BOLD}{GREEN}🧠 codex{RESET} {DIM}(Codex CLI · {acc_label}{stale_note}){RESET}")
+    print(f"{BOLD}{GREEN}🧠 {name}{RESET} {DIM}(Codex CLI · {acc_label}{stale_note}){RESET}")
     if res.get("placeholder"):
         print_loading_row("Limit 5-godzinny:")
         print_loading_row("Limit 7-dniowy:")
@@ -1366,28 +1746,19 @@ def display_codex(res):
     sw = rate_limit.get("secondary_window") or {}
     u_pw = pw.get("used_percent")
     u_sw = sw.get("used_percent")
-    blocked_by_weekly = weekly_limit_exhausted(u_sw)
+    sec_pw = codex_window_remaining_seconds(pw, age_seconds=age, now_ts=now)
+    sec_sw = codex_window_remaining_seconds(sw, age_seconds=age, now_ts=now)
 
     lbl_pw = format_window_label(pw.get("limit_window_seconds"), default_hours=5)
+    lbl_sw = format_window_label(sw.get("limit_window_seconds") or 604800)
+    reason_pw = f"{lbl_sw.rstrip(':').lower()} wyczerpany" if limit_exhausted(u_sw) else None
+    print_window_row(lbl_pw, u_pw, sec_pw, reason_pw)
+    print_window_row(lbl_sw, u_sw, sec_sw)
 
-    if blocked_by_weekly and (u_pw is not None or u_sw is not None):
-        print(f"  • {lbl_pw:<19} {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit 7-dniowy wyczerpany){RESET}")
-    elif u_pw is not None:
-        rem_pw = max(0.0, 100.0 - float(u_pw))
-        col_pw = color_for_remaining(rem_pw)
-        rem_sec_pw = codex_window_remaining_seconds(pw, age_seconds=age, now_ts=now)
-        rst_pw = format_reset_time(rem_sec_pw) if rem_sec_pw and rem_sec_pw > 0 else ""
-        rst_label = f" {DIM}(reset: {rst_pw}){RESET}" if rst_pw else ""
-        print(f"  • {lbl_pw:<19} {render_bar(rem_pw)} {col_pw}{BOLD}{rem_pw:5.1f}%{RESET} pozostało {DIM}(zużyto {u_pw:.1f}%){RESET}{rst_label}")
-
-    if u_sw is not None:
-        rem_sw = max(0.0, 100.0 - float(u_sw))
-        col_sw = color_for_remaining(rem_sw)
-        rem_sec_sw = codex_window_remaining_seconds(sw, age_seconds=age, now_ts=now)
-        rst_sw = format_reset_time(rem_sec_sw) if rem_sec_sw and rem_sec_sw > 0 else ""
-        rst_label = f" {DIM}(reset: {rst_sw}){RESET}" if rst_sw else ""
-        lbl_sw = format_window_label(sw.get("limit_window_seconds", 604800), default_hours=168)
-        print(f"  • {lbl_sw:<19} {render_bar(rem_sw)} {col_sw}{BOLD}{rem_sw:5.1f}%{RESET} pozostało {DIM}(zużyto {u_sw:.1f}%){RESET}{rst_label}")
+    reached = usage.get("rate_limit_reached_type")
+    reached_type = reached.get("type") if isinstance(reached, dict) else reached
+    if rate_limit.get("limit_reached") and "credits_depleted" in str(reached_type or ""):
+        print(f"  {DIM}Brak kredytów workspace, którymi można by obejść limit.{RESET}")
 
     credits = usage.get("credits") or {}
     if credits.get("has_credits"):
@@ -1398,16 +1769,10 @@ def display_codex(res):
 def print_agy_row(label, q_obj, blocked_by_weekly=False):
     if not isinstance(q_obj, dict) or not q_obj:
         return
-    disabled = bool(q_obj.get("disabled", False)) or blocked_by_weekly
     rem = q_obj.get("remaining_fraction")
-    sec = q_obj.get("reset_in_seconds")
-    if disabled:
-        print(f"  • {label:<19} {render_bar(0.0)} {RED}{BOLD}ZABLOKOWANY{RESET} {DIM}(limit tygodniowy wyczerpany){RESET}")
-    elif rem is not None:
-        pct = max(0.0, min(100.0, float(rem) * 100.0))
-        col = color_for_remaining(pct)
-        rst = f" {DIM}(reset: za {format_relative_seconds(sec)}){RESET}" if sec and sec > 0 else ""
-        print(f"  • {label:<19} {render_bar(pct)} {col}{BOLD}{pct:5.1f}%{RESET} pozostało {DIM}(zużyto {100.0 - pct:.1f}%){RESET}{rst}")
+    used = 100.0 if agy_window_exhausted(q_obj) else None if rem is None else 100.0 - float(rem) * 100.0
+    reason = "limit tygodniowy wyczerpany" if blocked_by_weekly else None
+    print_window_row(label, used, q_obj.get("reset_in_seconds"), reason)
 
 
 def display_antigravity(name, res):
@@ -1416,6 +1781,8 @@ def display_antigravity(name, res):
     short_email = shorten_account(email) if email else "…"
     age = res.get("age_seconds")
     age_str = f" · zaktualizowano {format_age(age)}" if age is not None else ""
+    if res.get("stale"):
+        age_str = f" · {YELLOW}cache ({format_age(age)}) — błąd odświeżania{RESET}{DIM}"
 
     print(f"{BOLD}{CYAN}🌐 {name}{RESET} {DIM}(Google Antigravity · {short_email}{age_str}){RESET}")
     if res.get("placeholder"):
@@ -1429,8 +1796,7 @@ def display_antigravity(name, res):
     quota = (res.get("data") or {}).get("quota") or {}
 
     gw = quota.get("gemini-weekly") or {}
-    gw_rem = gw.get("remaining_fraction")
-    gw_exhausted = bool(gw.get("disabled")) or (gw_rem is not None and float(gw_rem) <= 0.0)
+    gw_exhausted = agy_window_exhausted(gw)
 
     print_agy_row("Gemini 5h:", quota.get("gemini-5h"), blocked_by_weekly=gw_exhausted)
     print_agy_row("Gemini 7d (weekly):", gw)
@@ -1438,10 +1804,42 @@ def display_antigravity(name, res):
 
     if agy_3p_active(quota):
         tp_w = quota.get("3p-weekly") or {}
-        tp_w_rem = tp_w.get("remaining_fraction")
-        tp_w_exhausted = bool(tp_w.get("disabled")) or (tp_w_rem is not None and float(tp_w_rem) <= 0.0)
+        tp_w_exhausted = agy_window_exhausted(tp_w)
         print_agy_row("3P (Claude/GPT) 5h:", quota.get("3p-5h"), blocked_by_weekly=tp_w_exhausted)
         print_agy_row("3P (Claude/GPT) 7d:", tp_w)
+
+
+def gcp_topup_label(res):
+    topup = next_gcp_topup(res)
+    if not topup:
+        return ""
+    days = (topup - datetime.now().date()).days
+    when = "dziś" if days == 0 else "jutro" if days == 1 else f"za {days} dni" if days > 1 else "powinno już być"
+    return f" {DIM}(doładowanie: {topup:%d.%m.%Y}, {when}){RESET}"
+
+
+def display_vertex(res):
+    stale_note = format_stale_note(res)
+    if not res.get("stale") and res.get("age_seconds"):
+        stale_note = f" · zaktualizowano {format_age(res['age_seconds'])}"
+    print(f"{BOLD}{YELLOW}💳 vertex{RESET} {DIM}(opencode · kredyty Google Cloud{stale_note}){RESET}")
+    if res.get("placeholder"):
+        print_loading_row("Kredyty:")
+        return
+    if res.get("status") != "ok":
+        print(f"  {RED}Błąd: {res.get('error')}{RESET}")
+        return
+    credits = available_gcp_credits(res)
+    remaining = sum(c["remaining"] for c in credits)
+    if remaining <= 0:
+        print(f"  • {'Kredyty:':<19} {render_bar(0.0)} {RED}{BOLD}WYCZERPANE{RESET}{gcp_topup_label(res)}")
+        return
+    pct = gcp_remaining_pct(res)
+    original = sum(c["original"] for c in credits)
+    print(
+        f"  • {'Kredyty:':<19} {render_bar(pct)} "
+        f"{color_for_remaining(pct)}{BOLD}{remaining:.2f} zł{RESET} pozostało {DIM}(z {original:.2f} zł){RESET}{gcp_topup_label(res)}"
+    )
 
 
 def render_report(
@@ -1449,6 +1847,7 @@ def render_report(
     cursor_res,
     codex_res,
     agy_res,
+    vertex_res=None,
     filter_target="all",
     subtitle=None,
     show_hint=True,
@@ -1458,25 +1857,29 @@ def render_report(
     """Renderuje pełny raport na stdout."""
     should_cursor = filter_target in ("all", "agent", "cursor")
     should_claude = filter_target in ("all", "claude")
-    should_codex = filter_target in ("all", "codex", "openai")
 
     print_banner(subtitle=subtitle, tight=tight)
 
     entries = []
     if should_cursor and cursor_res:
-        entries.append((rem_7d_cursor(cursor_res), lambda: display_cursor(cursor_res)))
+        entries.append((sort_key("agent", cursor_res, rem_7d_cursor(cursor_res)), lambda: display_cursor(cursor_res)))
     if should_claude and claude_res:
-        entries.append((rem_7d_claude(claude_res), lambda: display_claude(claude_res)))
-    if should_codex and codex_res:
-        entries.append((rem_7d_codex(codex_res), lambda: display_codex(codex_res)))
+        entries.append((sort_key("claude", claude_res, rem_7d_claude(claude_res)), lambda: display_claude(claude_res)))
+    for prof in select_codex_profiles(filter_target):
+        res = (codex_res or {}).get(prof["name"])
+        if res:
+            entries.append((sort_key(prof["name"], res, rem_7d_codex(res)), lambda n=prof["name"], r=res: display_codex(r, n)))
     for a_name in ("agy", "agy2", "agy3"):
         if a_name in (agy_res or {}) and (
             filter_target in ("all", "agy-all", "google") or filter_target == a_name
         ):
             res = agy_res[a_name]
-            entries.append((rem_7d_agy(res), lambda n=a_name, r=res: display_antigravity(n, r)))
+            entries.append((sort_key(a_name, res, rem_7d_agy(res)), lambda n=a_name, r=res: display_antigravity(n, r)))
 
-    entries.sort(key=lambda e: e[0], reverse=True)
+    if vertex_res and filter_target in VERTEX_TARGETS:
+        entries.append((sort_key("vertex", vertex_res, gcp_remaining_pct(vertex_res)), lambda: display_vertex(vertex_res)))
+
+    entries.sort(key=lambda e: e[0])
 
     for i, (_, show) in enumerate(entries):
         if i > 0:
@@ -1487,7 +1890,7 @@ def render_report(
         print_separator()
 
     reset_events = collect_reset_timeline_events(
-        cursor_res, claude_res, codex_res, agy_res or {}, filter_target
+        cursor_res, claude_res, codex_res, agy_res or {}, filter_target, vertex_res
     )
     if reset_events:
         print_reset_timeline(reset_events)
@@ -1514,23 +1917,27 @@ def capture_report(*args, **kwargs):
     return buf.getvalue()
 
 
-def fetch_all_live(filter_target="all", force_agy_refresh=True, skip_agy_probe=False, quiet_agy=False):
+def fetch_all_live(
+    filter_target="all", force_agy_refresh=True, skip_agy_probe=False, quiet_agy=False, gcp_max_age=0
+):
     should_fetch_claude = filter_target in ("all", "claude")
     should_fetch_cursor = filter_target in ("all", "agent", "cursor")
-    should_fetch_codex = filter_target in ("all", "codex", "openai")
     should_fetch_agy = filter_target in ("all", "agy", "agy2", "agy3", "agy-all", "google")
 
     # skip_agy_probe: podgląd ciągły co minutę. Claude/Cursor/Codex to jedno HTTP,
     # Antigravity to start binarki na PTY — w pętli czytamy jego cache (który i tak
     # odświeża na bieżąco statusline.py aktywnej sesji), a probe robimy na żądanie ('r').
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        future_claude = executor.submit(fetch_claude_quota, cache_ttl=0) if should_fetch_claude else None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4 + len(CODEX_PROFILES)) as executor:
+        future_claude = executor.submit(fetch_claude_quota) if should_fetch_claude else None
         future_cursor = (
-            executor.submit(fetch_cursor_quota, cache_ttl=0, force_refresh=force_agy_refresh and not skip_agy_probe)
+            executor.submit(fetch_cursor_quota, force_refresh=force_agy_refresh and not skip_agy_probe)
             if should_fetch_cursor
             else None
         )
-        future_codex = executor.submit(fetch_codex_quota, cache_ttl=0) if should_fetch_codex else None
+        futures_codex = {
+            prof["name"]: executor.submit(fetch_codex_quota, profile=prof)
+            for prof in select_codex_profiles(filter_target)
+        }
         future_agy = (
             executor.submit(
                 fetch_agy_quotas,
@@ -1543,12 +1950,17 @@ def fetch_all_live(filter_target="all", force_agy_refresh=True, skip_agy_probe=F
             else None
         )
 
+        future_vertex = (
+            executor.submit(fetch_gcp_credits, max_age=gcp_max_age) if filter_target in VERTEX_TARGETS else None
+        )
+
         claude_res = future_claude.result() if future_claude else None
         cursor_res = future_cursor.result() if future_cursor else None
-        codex_res = future_codex.result() if future_codex else None
+        codex_res = {name: future.result() for name, future in futures_codex.items()}
         agy_res = future_agy.result() if future_agy else {}
+        vertex_res = future_vertex.result() if future_vertex else None
 
-    return claude_res, cursor_res, codex_res, agy_res
+    return claude_res, cursor_res, codex_res, agy_res, vertex_res
 
 
 # -------------------------------------------------------------
@@ -1594,15 +2006,14 @@ def load_cached_snapshot(filter_target="all"):
         if filter_target in ("all", "agent", "cursor")
         else None
     )
-    codex_res = (
-        read_cached(
-            "codex_quota.json",
+    codex_res = {
+        prof["name"]: read_cached(
+            prof["cache"],
             lambda d, a: sanitize_expired_codex_windows(d.get("usage"), age_seconds=a, now_ts=now),
         )
-        or {"status": "ok", "placeholder": True, "agent": "codex"}
-        if filter_target in ("all", "codex", "openai")
-        else None
-    )
+        or {"status": "ok", "placeholder": True, "agent": prof["name"]}
+        for prof in select_codex_profiles(filter_target)
+    }
 
     agy_res = {}
     if filter_target in ("all", "agy", "agy2", "agy3", "agy-all", "google"):
@@ -1614,7 +2025,12 @@ def load_cached_snapshot(filter_target="all"):
             else:
                 agy_res[prof["name"]] = {"status": "ok", "placeholder": True, "profile": prof}
 
-    return claude_res, cursor_res, codex_res, agy_res
+    vertex_res = None
+    gcp_account = read_gcp_billing_account() if filter_target in VERTEX_TARGETS else None
+    if gcp_account:
+        vertex_res = read_gcp_cache(gcp_account) or {"status": "ok", "placeholder": True, "agent": "vertex"}
+
+    return claude_res, cursor_res, codex_res, agy_res, vertex_res
 
 
 def _char_display_width(ch):
@@ -1677,17 +2093,14 @@ def draw_watch_frame(text):
 def run_watch(filter_target="all", interval=60.0, initial_agy_refresh=False):
     interval = max(1.0, float(interval))
     if not sys.stdout.isatty():
-        claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
+        state = fetch_all_live(
             filter_target=filter_target,
             force_agy_refresh=initial_agy_refresh,
             skip_agy_probe=not initial_agy_refresh,
             quiet_agy=True,
         )
         render_report(
-            claude_res,
-            cursor_res,
-            codex_res,
-            agy_res,
+            *state,
             filter_target=filter_target,
             show_hint=False,
             tight=True,
@@ -1761,6 +2174,7 @@ def run_watch(filter_target="all", interval=60.0, initial_agy_refresh=False):
                 force_agy_refresh=force_agy_next,
                 skip_agy_probe=not force_agy_next,
                 quiet_agy=True,
+                gcp_max_age=0 if force_agy_next else GCP_WATCH_TTL,
             )
             force_agy_next = False
             if stop_requested:
@@ -1833,16 +2247,16 @@ def main():
         "args_pos",
         metavar="agent",
         nargs="*",
-        help="Opcjonalny filtr: agent (cursor), claude, codex, agy, agy2, agy3, agy-all (w --watch także interwał w sekundach)",
+        help="Opcjonalny filtr: agent (cursor), claude, codex, codex2, codex-all, agy, agy2, agy3, agy-all, vertex (w --watch także interwał w sekundach)",
     )
     parser.add_argument(
-        "-r", "--refresh", action="store_true", help="Wymuś odświeżenie limitów Google Antigravity"
+        "-r", "--refresh", action="store_true", help=f"Wymuś odświeżenie limitów Google Antigravity (domyślnie tylko, gdy cache ma ponad {AGY_CACHE_TTL} s)"
     )
     parser.add_argument(
         "-f",
         "--fast",
         action="store_true",
-        help="Pomiń probe Antigravity (zostaw cache). Claude, Cursor i Codex i tak idą z API",
+        help="Pomiń probe Antigravity i Chrome (zostaw cache). Claude, Cursor i Codex i tak idą z API",
     )
     parser.add_argument(
         "-w",
@@ -1857,9 +2271,16 @@ def main():
         default=60.0,
         help="Interwał odświeżania w sekundach dla --watch (domyślnie: 60)",
     )
+    parser.add_argument(
+        "--login", action="store_true", help="Zaloguj osobny profil Chrome do odczytu kredytów Google Cloud"
+    )
     parser.add_argument("--no-color", action="store_true", help="Wyłącz kolory ANSI")
     parser.add_argument("--json", action="store_true", help="Zwróć dane w formacie JSON")
     args = parser.parse_args()
+
+    if args.login:
+        gcp_login()
+        return
 
     if args.no_color:
         disable_colors()
@@ -1881,7 +2302,7 @@ def main():
             except ValueError:
                 pass
         parser.error(
-            f"nieznany filtr '{tok}' (dostępne: agent, claude, codex, agy, agy2, agy3, agy-all)"
+            f"nieznany filtr '{tok}' (dostępne: agent, claude, codex, codex2, codex-all, agy, agy2, agy3, agy-all, vertex)"
         )
 
     if filter_target is None:
@@ -1896,10 +2317,11 @@ def main():
         return
 
     skip_agy = args.fast and not args.refresh
-    claude_res, cursor_res, codex_res, agy_res = fetch_all_live(
+    claude_res, cursor_res, codex_res, agy_res, vertex_res = fetch_all_live(
         filter_target=filter_target,
-        force_agy_refresh=args.refresh or not args.fast,
+        force_agy_refresh=args.refresh,
         skip_agy_probe=skip_agy,
+        gcp_max_age=math.inf if skip_agy else 0,
     )
 
     if args.json:
@@ -1908,15 +2330,16 @@ def main():
             full_json["agent"] = cursor_res
         if claude_res:
             full_json["claude"] = claude_res
-        if codex_res:
-            full_json["codex"] = codex_res
+        full_json.update(codex_res or {})
         for k in ("agy", "agy2", "agy3"):
             if k in (agy_res or {}):
                 full_json[k] = agy_res[k]
+        if vertex_res:
+            full_json["vertex"] = vertex_res
         print(json.dumps(full_json, indent=2, default=str))
         return
 
-    render_report(claude_res, cursor_res, codex_res, agy_res or {}, filter_target=filter_target)
+    render_report(claude_res, cursor_res, codex_res, agy_res or {}, vertex_res, filter_target=filter_target)
 
 
 if __name__ == "__main__":

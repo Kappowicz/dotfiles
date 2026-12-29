@@ -57,11 +57,14 @@ def main():
             if email and "quota" in data:
                 os.makedirs(CACHE_DIR, exist_ok=True)
                 target = os.path.join(CACHE_DIR, f"{PROFILE_NAME}.json")
+                # Serializacja przed utworzeniem pliku: agy potrafi ubić ten proces w trakcie
+                # zapisu, a osierocone pliki .tmp sprząta potem `limits`.
+                payload = json.dumps(data)
                 tmp_path = f"{target}.tmp.{os.getpid()}"
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as f_cache:
-                        json.dump(data, f_cache)
+                        f_cache.write(payload)
                     os.replace(tmp_path, target)
                 except Exception:
                     try:
